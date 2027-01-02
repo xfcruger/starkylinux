@@ -487,7 +487,7 @@ step_deploy() {
     ok "Mounted at /mnt/target (UUID=${ROOT_UUID})"
 
     msg "[3/6] Transferring KestrelLinux 3.0 system files..."
-    mkdir -p /mnt/target/boot/grub /mnt/target/proc /mnt/target/sys /mnt/target/dev /mnt/target/tmp /mnt/target/run /mnt/target/mnt /mnt/target/home /mnt/target/lib64 /mnt/target/usr/lib
+    mkdir -p /mnt/target/boot/grub /mnt/target/proc /mnt/target/sys /mnt/target/dev /mnt/target/tmp /mnt/target/run /mnt/target/mnt /mnt/target/home /mnt/target/lib /mnt/target/lib64 /mnt/target/usr/lib
     chmod 1777 /mnt/target/tmp
 
     for dir in bin sbin etc root usr var; do
