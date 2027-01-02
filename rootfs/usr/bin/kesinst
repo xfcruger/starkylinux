@@ -5,35 +5,13 @@ if [ "$(id -u)" -ne 0 ]; then
     exit 1
 fi
 
-trap '' INT TSTP QUIT
-
-export TERMINFO=/etc/terminfo
-[ -d /usr/share/terminfo ] && export TERMINFO=/usr/share/terminfo
-export NCURSES_NO_UTF8_ACS=1
-printf "\033%%G" 2>/dev/null || true
+trap 'stty echo 2>/dev/null || true; printf "\033[?25h\033[0m\n"; exit 130' INT TERM
+trap 'stty echo 2>/dev/null || true; printf "\033[?25h\033[0m"' EXIT
 
 mkdir -p /etc /lib64 /usr/lib
 printf "/lib\n/usr/lib\n/usr/local/lib\n" > /etc/ld-musl-x86_64.path
 
-export DIALOGRC=/tmp/kesinst_dialogrc
-cat << 'EOF' > "$DIALOGRC"
-use_shadow = ON
-use_colors = ON
-EOF
-
 FOOTER_TEXT="KestrelLinux 3.0  |  https://github.com"
-UI="dialog --ascii-lines --colors"
-
-tui() {
-    local ROWS=$(stty size 2>/dev/null | awk '{print $1}')
-    local COLS=$(stty size 2>/dev/null | awk '{print $2}')
-    [ -z "$ROWS" ] && ROWS=25
-    [ -z "$COLS" ] && COLS=80
-    local PAD=$(( (COLS - ${#FOOTER_TEXT}) / 2 ))
-    [ "$PAD" -lt 0 ] && PAD=0
-    printf "\033[%d;1H\033[44;37;1m%*s%s%*s\033[0m\033[1;1H" "$ROWS" "$PAD" "" "$FOOTER_TEXT" "$((COLS - PAD - ${#FOOTER_TEXT}))" "" >/dev/tty 2>/dev/null || true
-    $UI "$@"
-}
 
 if [ -d /sys/firmware/efi ]; then
     BOOT_MODE="UEFI"
@@ -56,22 +34,235 @@ SVC_WEB="OFF"
 SVC_SSH="OFF"
 SWAP_SIZE="2G"
 
+get_term_size() {
+    ROWS=$(stty size 2>/dev/null | awk '{print $1}')
+    COLS=$(stty size 2>/dev/null | awk '{print $2}')
+    [ -z "$ROWS" ] && ROWS=25
+    [ -z "$COLS" ] && COLS=80
+}
+
+draw_bg() {
+    get_term_size
+    printf "\033[44;37m\033[2J\033[1;1H"
+    local PAD=$(( (COLS - ${#FOOTER_TEXT}) / 2 ))
+    [ "$PAD" -lt 0 ] && PAD=0
+    printf "\033[%d;1H\033[40;37;1m%*s%s%*s\033[0m" "$ROWS" "$PAD" "" "$FOOTER_TEXT" "$((COLS - PAD - ${#FOOTER_TEXT}))" ""
+}
+
+draw_box() {
+    local TITLE="$1" H="$2" W="$3"
+    get_term_size
+    TOP=$(( (ROWS - H) / 2 ))
+    LEFT=$(( (COLS - W) / 2 ))
+    [ "$TOP" -lt 2 ] && TOP=2
+    [ "$LEFT" -lt 2 ] && LEFT=2
+
+    local i=1
+    while [ "$i" -le "$H" ]; do
+        printf "\033[%d;%dH\033[40m%*s\033[0m" "$((TOP + i))" "$((LEFT + 2))" "$W" ""
+        i=$((i + 1))
+    done
+
+    printf "\033[%d;%dH\033[47;30m+%*s+\033[0m" "$TOP" "$LEFT" "$((W - 2))" "" | tr ' ' '-'
+    local TPAD=$(( (W - ${#TITLE} - 2) / 2 ))
+    [ "$TPAD" -lt 1 ] && TPAD=1
+    printf "\033[%d;%dH\033[47;34;1m %s \033[0m" "$TOP" "$((LEFT + TPAD))" "$TITLE"
+
+    i=1
+    while [ "$i" -lt "$((H - 1))" ]; do
+        printf "\033[%d;%dH\033[47;30m|%*s|\033[0m" "$((TOP + i))" "$LEFT" "$((W - 2))" ""
+        i=$((i + 1))
+    done
+    printf "\033[%d;%dH\033[47;30m+%*s+\033[0m" "$((TOP + H - 1))" "$LEFT" "$((W - 2))" "" | tr ' ' '-'
+}
+
+read_key() {
+    local K1 K2 K3
+    stty -echo -icanon min 1 time 0 2>/dev/null || true
+    K1=$(dd bs=1 count=1 2>/dev/null)
+    if [ "$K1" = "$(printf '\033')" ]; then
+        stty -echo -icanon min 0 time 1 2>/dev/null || true
+        K2=$(dd bs=1 count=1 2>/dev/null)
+        K3=$(dd bs=1 count=1 2>/dev/null)
+        stty -echo -icanon min 1 time 0 2>/dev/null || true
+        case "${K2}${K3}" in
+            "[A"|"OA") echo "UP" ;;
+            "[B"|"OB") echo "DOWN" ;;
+            "[C"|"OC") echo "RIGHT" ;;
+            "[D"|"OD") echo "LEFT" ;;
+            "")        echo "ESC" ;;
+            *)         echo "OTHER" ;;
+        esac
+    elif [ -z "$K1" ]; then
+        echo "ENTER"
+    elif [ "$K1" = " " ]; then
+        echo "SPACE"
+    elif [ "$K1" = "q" ] || [ "$K1" = "Q" ]; then
+        echo "ESC"
+    else
+        echo "$K1"
+    fi
+}
+
+tui_menu() {
+    local TITLE="$1" SUB="$2" H="$3" W="$4" VIS="$5"
+    shift 5
+    local CNT=$(( $# / 2 ))
+    local IDX=0 OFF=0
+
+    printf "\033[?25l"
+    draw_bg
+    draw_box "$TITLE" "$H" "$W"
+    printf "\033[%d;%dH\033[47;30m%-*s\033[0m" "$((TOP + 1))" "$((LEFT + 2))" "$((W - 4))" "$SUB"
+
+    while true; do
+        [ "$IDX" -lt "$OFF" ] && OFF="$IDX"
+        [ "$IDX" -ge "$((OFF + VIS))" ] && OFF=$((IDX - VIS + 1))
+
+        local r=0
+        while [ "$r" -lt "$VIS" ]; do
+            local ITEM_I=$((OFF + r))
+            local ROW_Y=$((TOP + 3 + r))
+            if [ "$ITEM_I" -lt "$CNT" ]; then
+                local POS=$((ITEM_I * 2 + 1))
+                local TAG=$(eval "printf '%s' \"\${$POS}\"")
+                local DESC=$(eval "printf '%s' \"\${$((POS + 1))}\"")
+                local LINE=$(printf " %-12s %s" "$TAG" "$DESC" | cut -c1-$((W - 6)))
+                if [ "$ITEM_I" -eq "$IDX" ]; then
+                    printf "\033[%d;%dH\033[44;37;1m%-*s\033[0m" "$ROW_Y" "$((LEFT + 3))" "$((W - 6))" "$LINE"
+                else
+                    printf "\033[%d;%dH\033[47;30m%-*s\033[0m" "$ROW_Y" "$((LEFT + 3))" "$((W - 6))" "$LINE"
+                fi
+            else
+                printf "\033[%d;%dH\033[47;30m%*s\033[0m" "$ROW_Y" "$((LEFT + 3))" "$((W - 6))" ""
+            fi
+            r=$((r + 1))
+        done
+
+        printf "\033[%d;%dH\033[47;34;1m [Up/Down] Move   [Enter] Select   [Esc] Back \033[0m" "$((TOP + H - 2))" "$((LEFT + 3))"
+
+        local KEY=$(read_key)
+        case "$KEY" in
+            UP)    [ "$IDX" -gt 0 ] && IDX=$((IDX - 1)) ;;
+            DOWN)  [ "$IDX" -lt "$((CNT - 1))" ] && IDX=$((IDX + 1)) ;;
+            ENTER)
+                local POS=$((IDX * 2 + 1))
+                MENU_RESULT=$(eval "printf '%s' \"\${$POS}\"")
+                stty echo icanon 2>/dev/null || true
+                printf "\033[?25h"
+                return 0
+                ;;
+            ESC)
+                stty echo icanon 2>/dev/null || true
+                printf "\033[?25h"
+                return 1
+                ;;
+        esac
+    done
+}
+
+tui_input() {
+    local TITLE="$1" PROMPT="$2" DEFAULT="$3" SECRET="${4:-0}"
+    local W=56 H=9
+    draw_bg
+    draw_box "$TITLE" "$H" "$W"
+    printf "\033[%d;%dH\033[47;30m%-*s\033[0m" "$((TOP + 2))" "$((LEFT + 3))" "$((W - 6))" "$PROMPT"
+    printf "\033[%d;%dH\033[46;30m%*s\033[0m" "$((TOP + 4))" "$((LEFT + 3))" "$((W - 6))" ""
+    printf "\033[%d;%dH\033[47;34;1m [Enter] Confirm   (Leave empty to keep/skip) \033[0m" "$((TOP + 6))" "$((LEFT + 3))"
+    printf "\033[%d;%dH\033[46;30m\033[?25h" "$((TOP + 4))" "$((LEFT + 4))"
+
+    stty icanon 2>/dev/null || true
+    if [ "$SECRET" = "1" ]; then
+        stty -echo 2>/dev/null || true
+    else
+        stty echo 2>/dev/null || true
+        [ -n "$DEFAULT" ] && printf "\033[%d;%dH\033[47;30mCurrent: %s\033[0m" "$((TOP + 3))" "$((LEFT + 3))" "$DEFAULT"
+        printf "\033[%d;%dH\033[46;30m" "$((TOP + 4))" "$((LEFT + 4))"
+    fi
+    IFS= read -r INPUT_RESULT
+    stty echo icanon 2>/dev/null || true
+    printf "\033[0m"
+    [ -z "$INPUT_RESULT" ] && [ "$SECRET" = "0" ] && INPUT_RESULT="$DEFAULT"
+    return 0
+}
+
+tui_msg() {
+    local TITLE="$1" TEXT="$2"
+    local W=62 H=8
+    printf "\033[?25l"
+    draw_bg
+    draw_box "$TITLE" "$H" "$W"
+    printf "\033[%d;%dH\033[47;30m%-*s\033[0m" "$((TOP + 3))" "$((LEFT + 3))" "$((W - 6))" "$TEXT"
+    printf "\033[%d;%dH\033[44;37;1m  < OK >  \033[0m" "$((TOP + 5))" "$((LEFT + (W - 10) / 2))"
+    while true; do
+        local K=$(read_key)
+        [ "$K" = "ENTER" ] || [ "$K" = "ESC" ] || [ "$K" = "SPACE" ] && break
+    done
+    stty echo icanon 2>/dev/null || true
+    printf "\033[?25h"
+}
+
+tui_yesno() {
+    local TITLE="$1" TEXT="$2"
+    local W=64 H=9 SEL=0
+    printf "\033[?25l"
+    draw_bg
+    draw_box "$TITLE" "$H" "$W"
+    printf "\033[%d;%dH\033[47;30m%-*s\033[0m" "$((TOP + 3))" "$((LEFT + 3))" "$((W - 6))" "$TEXT"
+    while true; do
+        if [ "$SEL" -eq 0 ]; then
+            printf "\033[%d;%dH\033[44;37;1m  < Yes >  \033[47;30m    < No >   \033[0m" "$((TOP + 6))" "$((LEFT + (W - 24) / 2))"
+        else
+            printf "\033[%d;%dH\033[47;30m  < Yes >    \033[44;37;1m  < No >  \033[0m" "$((TOP + 6))" "$((LEFT + (W - 24) / 2))"
+        fi
+        local K=$(read_key)
+        case "$K" in
+            LEFT|RIGHT|SPACE) SEL=$((1 - SEL)) ;;
+            ENTER)
+                stty echo icanon 2>/dev/null || true
+                printf "\033[?25h"
+                return "$SEL"
+                ;;
+            ESC)
+                stty echo icanon 2>/dev/null || true
+                printf "\033[?25h"
+                return 1
+                ;;
+        esac
+    done
+}
+
+tui_gauge() {
+    local TITLE="$1" TEXT="$2" PCT="$3"
+    local W=64 H=8
+    printf "\033[?25l"
+    draw_bg
+    draw_box "$TITLE" "$H" "$W"
+    printf "\033[%d;%dH\033[47;30m%-*s\033[0m" "$((TOP + 2))" "$((LEFT + 3))" "$((W - 6))" "$TEXT"
+    local BW=$((W - 8))
+    local FILL=$((PCT * BW / 100))
+    local BAR="" i=0
+    while [ "$i" -lt "$BW" ]; do
+        [ "$i" -lt "$FILL" ] && BAR="${BAR}#" || BAR="${BAR}-"
+        i=$((i + 1))
+    done
+    printf "\033[%d;%dH\033[47;34;1m[%s]\033[0m" "$((TOP + 4))" "$((LEFT + 3))" "$BAR"
+    printf "\033[%d;%dH\033[47;30;1m %3d%% \033[0m" "$((TOP + 5))" "$((LEFT + (W - 6) / 2))" "$PCT"
+}
 step_network() {
     if command -v kesnet >/dev/null 2>&1; then
+        printf "\033[0m\033[2J\033[1;1H"
         kesnet
     else
-        tui --title " Network " --msgbox "\nkesnet utility is not available." 7 42
+        tui_msg " Network " "kesnet utility is not available."
     fi
 }
 
 step_identity() {
-    local H SEL
-    H=$(tui --title " System Identity :: Hostname " \
-        --inputbox "\nEnter machine hostname:" 9 48 "$NEW_HOST" 3>&1 1>&2 2>&3) || return 0
-    [ -n "$H" ] && NEW_HOST="$H"
+    tui_input " System Identity :: Hostname " "Enter machine hostname:" "$NEW_HOST" 0
+    [ -n "$INPUT_RESULT" ] && NEW_HOST="$INPUT_RESULT"
 
-    SEL=$(tui --title " System Identity :: Timezone (All 39 UTC Offsets) " \
-        --menu "Select your UTC offset:" 22 72 14 \
+    tui_menu " System Identity :: Timezone (All 39 UTC Offsets) " "Select your UTC offset:" 20 74 13 \
         "UTC-12:00" "Baker Island, Howland Island" \
         "UTC-11:00" "American Samoa, Niue" \
         "UTC-10:00" "Hawaii, Cook Islands, Tahiti" \
@@ -110,10 +301,10 @@ step_identity() {
         "UTC+12:45" "Chatham Islands (Standard)" \
         "UTC+13:00" "Tonga, Samoa, Tokelau, Phoenix Islands" \
         "UTC+13:45" "Chatham Islands (Daylight)" \
-        "UTC+14:00" "Line Islands (Kiritimati)" 3>&1 1>&2 2>&3) || return 0
+        "UTC+14:00" "Line Islands (Kiritimati)" || return 0
 
-    TZ_LABEL="$SEL"
-    TZ_POSIX=$(echo "$SEL" | awk '{
+    TZ_LABEL="$MENU_RESULT"
+    TZ_POSIX=$(echo "$TZ_LABEL" | awk '{
         s = substr($0, 4, 1);
         rest = substr($0, 5);
         split(rest, hm, ":");
@@ -127,41 +318,40 @@ step_identity() {
 }
 
 step_accounts() {
-    local P1 P2 U UP1 UP2
-    P1=$(tui --title " Accounts :: Root Password " \
-        --insecure --passwordbox "\nSet 'root' password (leave empty for none):" 9 54 3>&1 1>&2 2>&3) || return 0
+    tui_input " Accounts :: Root Password " "Set 'root' password (empty = none):" "" 1
+    local P1="$INPUT_RESULT"
     if [ -z "$P1" ]; then
         ROOT_PASS=""
     else
-        P2=$(tui --title " Accounts :: Confirm Root " \
-            --insecure --passwordbox "\nConfirm 'root' password:" 9 48 3>&1 1>&2 2>&3) || return 0
-        if [ "$P1" = "$P2" ]; then
+        tui_input " Accounts :: Confirm Root " "Confirm 'root' password:" "" 1
+        if [ "$P1" = "$INPUT_RESULT" ]; then
             ROOT_PASS="$P1"
         else
-            tui --title " Error " --msgbox "\n\Z1Root passwords did not match.\Zn" 7 42
+            tui_msg " Error " "Root passwords did not match!"
             return 0
         fi
     fi
 
-    U=$(tui --title " Accounts :: Sudo User " \
-        --inputbox "\nRegular user login (leave empty to skip):" 9 52 "$NEW_USER" 3>&1 1>&2 2>&3) || return 0
+    tui_input " Accounts :: Sudo User " "Regular user login (empty = skip):" "" 0
+    local U="$INPUT_RESULT"
     if [ -z "$U" ]; then
         NEW_USER=""
         USER_PASS=""
         return 0
     fi
 
-    UP1=$(tui --title " Accounts :: Password for $U " \
-        --insecure --passwordbox "\nSet password for '$U':" 9 48 3>&1 1>&2 2>&3) || return 0
-    UP2=$(tui --title " Accounts :: Confirm $U " \
-        --insecure --passwordbox "\nConfirm password for '$U':" 9 48 3>&1 1>&2 2>&3) || return 0
+    tui_input " Accounts :: Password for $U " "Set password for '$U':" "" 1
+    local UP1="$INPUT_RESULT"
+    tui_input " Accounts :: Confirm $U " "Confirm password for '$U':" "" 1
+    local UP2="$INPUT_RESULT"
     if [ -n "$UP1" ] && [ "$UP1" = "$UP2" ]; then
         NEW_USER="$U"
         USER_PASS="$UP1"
     else
-        tui --title " Error " --msgbox "\n\Z1User password cannot be empty and must match.\Zn" 7 50
+        tui_msg " Error " "User password cannot be empty and must match!"
     fi
 }
+
 get_part_info() {
     local DEV="$1"
     local BNAME=$(basename "$DEV")
@@ -184,55 +374,47 @@ select_target_disk() {
         local MOD=$(cat "$blk/device/model" 2>/dev/null | tr -s ' ' || echo "Drive")
         set -- "$@" "$DNAME" "${GB} GB - ${MOD}"
     done
-    [ $# -eq 0 ] && { tui --title " Error " --msgbox "\n\Z1No storage drives detected!\Zn" 7 40; return 1; }
-    local SEL
-    SEL=$(tui --title " Storage :: Select Drive ($BOOT_MODE) " \
-        --menu "Choose target drive for KestrelLinux 3.0:" 14 60 6 "$@" 3>&1 1>&2 2>&3) || return 1
-    TARGET_DISK="$SEL"
+    [ $# -eq 0 ] && { tui_msg " Error " "No storage drives detected!"; return 1; }
+    tui_menu " Storage :: Select Drive ($BOOT_MODE) " "Choose target drive for KestrelLinux 3.0:" 14 64 7 "$@" || return 1
+    TARGET_DISK="$MENU_RESULT"
     return 0
 }
 
 step_disks() {
     select_target_disk || return 0
-    local TOOL
-    TOOL=$(tui --title " Partition Editor ($TARGET_DISK) " \
-        --menu "Choose partition tool:" 12 56 3 \
+    tui_menu " Partition Editor ($TARGET_DISK) " "Choose partition tool:" 11 60 3 \
         "cfdisk" "Visual TUI partition editor" \
         "fdisk"  "Classic CLI partition editor" \
-        "skip"   "Skip (use auto-partitioning)" 3>&1 1>&2 2>&3) || return 0
+        "skip"   "Skip (use auto-partitioning)" || return 0
 
-    [ "$TOOL" = "skip" ] && return 0
+    [ "$MENU_RESULT" = "skip" ] && return 0
 
-    if ! command -v "$TOOL" >/dev/null 2>&1; then
-        tui --title " Error " --msgbox "\n\Z1$TOOL is not installed in this ISO.\Zn\nUse 'skip' and choose 'auto' in Storage." 8 52
+    if ! command -v "$MENU_RESULT" >/dev/null 2>&1; then
+        tui_msg " Error " "$MENU_RESULT is not installed in this ISO."
         return 0
     fi
 
-    clear
-    NCURSES_NO_UTF8_ACS=1 "$TOOL" "$TARGET_DISK"
+    printf "\033[0m\033[2J\033[1;1H"
+    "$MENU_RESULT" "$TARGET_DISK"
     blockdev --rereadpt "$TARGET_DISK" 2>/dev/null || true
     mdev -s >/dev/null 2>&1
 }
 
 step_storage() {
-    local MODE
-    MODE=$(tui --title " Storage & Filesystems " \
-        --menu "Configure disk layout, formatting & swap:" 15 68 4 \
+    tui_menu " Storage & Filesystems " "Configure disk layout, formatting & swap:" 13 68 4 \
         "auto"   "Auto-partition & format entire drive (${TARGET_DISK:-select drive})" \
         "format" "Format a partition (ext4 / xfs / vfat / swap)" \
         "manual" "Assign mount points to prepared partitions" \
-        "swap"   "Configure /swapfile size [current: ${SWAP_SIZE}]" 3>&1 1>&2 2>&3) || return 0
+        "swap"   "Configure /swapfile size [current: ${SWAP_SIZE}]" || return 0
 
-    case "$MODE" in
+    case "$MENU_RESULT" in
         auto)
             [ -z "$TARGET_DISK" ] && { select_target_disk || return 0; }
-            local FS
-            FS=$(tui --title " Root Filesystem " \
-                --menu "Choose filesystem for / (Root):" 12 58 2 \
+            tui_menu " Root Filesystem " "Choose filesystem for / (Root):" 11 60 2 \
                 "ext4" "EXT4 - balanced speed & reliability (Recommended)" \
-                "xfs"  "XFS - high throughput journaling filesystem" 3>&1 1>&2 2>&3) || return 0
+                "xfs"  "XFS - high throughput journaling filesystem" || return 0
             PART_MODE="auto"
-            ROOT_FS="$FS"
+            ROOT_FS="$MENU_RESULT"
             ;;
         format)
             set --
@@ -240,37 +422,24 @@ step_storage() {
                 [ -b "$dev" ] || continue
                 set -- "$@" "$dev" "$(get_part_info "$dev")"
             done
-            [ $# -eq 0 ] && { tui --title " Format " --msgbox "\nNo partitions found. Use '4.Disks' first." 7 48; return 0; }
-            local P TFS
-            P=$(tui --title " Format Partition " \
-                --menu "Select partition to format:" 15 60 7 "$@" 3>&1 1>&2 2>&3) || return 0
-            TFS=$(tui --title " Target Filesystem ($P) " \
-                --menu "Select new filesystem:" 13 56 4 \
+            [ $# -eq 0 ] && { tui_msg " Format " "No partitions found. Use '4.Disks' first."; return 0; }
+            tui_menu " Format Partition " "Select partition to format:" 15 62 7 "$@" || return 0
+            local P="$MENU_RESULT"
+            tui_menu " Target Filesystem ($P) " "Select new filesystem:" 13 58 4 \
                 "ext4" "Linux EXT4" \
                 "xfs"  "Linux XFS" \
                 "vfat" "FAT32 (EFI System Partition)" \
-                "swap" "Linux Swap" 3>&1 1>&2 2>&3) || return 0
-            tui --title " \Z1Confirm Format\Zn " \
-                --yesno "\n\Z1WARNING: All data on $P will be erased!\Zn\n\nFormat $P as $TFS?" 9 54 || return 0
+                "swap" "Linux Swap" || return 0
+            local TFS="$MENU_RESULT"
+            tui_yesno " Confirm Format " "WARNING: All data on $P will be erased! Format as $TFS?" || return 0
             umount "$P" >/dev/null 2>&1 || true
             case "$TFS" in
-                ext4)
-                    command -v mkfs.ext4 >/dev/null 2>&1 || kespkg install -y e2fsprogs >/dev/null 2>&1
-                    mkfs.ext4 -F -q -L KESTREL "$P" >/dev/null 2>&1
-                    ;;
-                xfs)
-                    command -v mkfs.xfs >/dev/null 2>&1 || kespkg install -y xfsprogs >/dev/null 2>&1
-                    mkfs.xfs -f -q -L KESTREL "$P" >/dev/null 2>&1
-                    ;;
-                vfat)
-                    command -v mkfs.vfat >/dev/null 2>&1 || kespkg install -y dosfstools >/dev/null 2>&1
-                    mkfs.vfat -F 32 -n EFI "$P" >/dev/null 2>&1
-                    ;;
-                swap)
-                    mkswap -L SWAP "$P" >/dev/null 2>&1
-                    ;;
+                ext4) mkfs.ext4 -F -q -L KESTREL "$P" >/dev/null 2>&1 ;;
+                xfs)  mkfs.xfs -f -q -L KESTREL "$P" >/dev/null 2>&1 ;;
+                vfat) mkfs.vfat -F 32 -n EFI "$P" >/dev/null 2>&1 ;;
+                swap) mkswap -L SWAP "$P" >/dev/null 2>&1 ;;
             esac
-            tui --title " Done " --msgbox "\n$P formatted as $TFS." 7 40
+            tui_msg " Done " "$P formatted as $TFS."
             ;;
         manual)
             set --
@@ -278,15 +447,14 @@ step_storage() {
                 [ -b "$dev" ] || continue
                 set -- "$@" "$dev" "$(get_part_info "$dev")"
             done
-            [ $# -eq 0 ] && { tui --title " Manual " --msgbox "\nNo partitions found." 7 38; return 0; }
-            local RP EP
-            RP=$(tui --title " Root Partition (/) " \
-                --menu "Select partition for / (Root):" 14 56 6 "$@" 3>&1 1>&2 2>&3) || return 0
+            [ $# -eq 0 ] && { tui_msg " Manual " "No partitions found."; return 0; }
+            tui_menu " Root Partition (/) " "Select partition for / (Root):" 15 60 7 "$@" || return 0
+            local RP="$MENU_RESULT" EP=""
             if [ "$BOOT_MODE" = "UEFI" ]; then
-                EP=$(tui --title " EFI Partition (/boot/efi) " \
-                    --menu "Select FAT32 EFI partition:" 14 56 6 "$@" 3>&1 1>&2 2>&3) || return 0
+                tui_menu " EFI Partition (/boot/efi) " "Select FAT32 EFI partition:" 15 60 7 "$@" || return 0
+                EP="$MENU_RESULT"
                 if [ "$EP" = "$RP" ]; then
-                    tui --title " Error " --msgbox "\n\Z1EFI partition cannot be the same as Root partition!\Zn" 7 56
+                    tui_msg " Error " "EFI partition cannot be the same as Root partition!"
                     return 0
                 fi
                 EFI_PART="$EP"
@@ -298,29 +466,77 @@ step_storage() {
             [ -z "$TARGET_DISK" ] && TARGET_DISK=$(echo "$ROOT_PART" | sed -E 's/p?[0-9]+$//')
             ;;
         swap)
-            local SW
-            SW=$(tui --title " Swapfile Size " \
-                --inputbox "\nEnter /swapfile size (e.g. 2G, 4G, or 0 to disable):" 9 54 "$SWAP_SIZE" 3>&1 1>&2 2>&3) || return 0
-            SWAP_SIZE="${SW:-0}"
+            tui_input " Swapfile Size " "Enter /swapfile size (e.g. 2G, 4G, or 0 to disable):" "$SWAP_SIZE" 0
+            SWAP_SIZE="${INPUT_RESULT:-0}"
             ;;
     esac
 }
 
 step_services() {
-    local SV
-    SV=$(tui --title " Autostart Services " \
-        --checklist "Press SPACE to toggle and ENTER to confirm:" 12 62 2 \
-        "kesweb" "Web Control Panel & File Manager (port 8080)" "$SVC_WEB" \
-        "sshd"   "OpenSSH Remote Server (port 22)" "$SVC_SSH" 3>&1 1>&2 2>&3) || return 0
-    echo "$SV" | grep -q "kesweb" && SVC_WEB="ON" || SVC_WEB="OFF"
-    echo "$SV" | grep -q "sshd" && SVC_SSH="ON" || SVC_SSH="OFF"
+    local IDX=0
+    printf "\033[?25l"
+    draw_bg
+    draw_box " Autostart Services " 12 66
+    printf "\033[%d;%dH\033[47;30m%-*s\033[0m" "$((TOP + 1))" "$((LEFT + 2))" 62 "Toggle background services to start on boot:"
+
+    while true; do
+        local M1="[ ]" M2="[ ]"
+        [ "$SVC_WEB" = "ON" ] && M1="[*]"
+        [ "$SVC_SSH" = "ON" ] && M2="[*]"
+
+        local L1=" $M1 kesweb  - Web Control Panel & File Manager (port 8080)"
+        local L2=" $M2 sshd    - OpenSSH Remote Server (port 22)"
+
+        if [ "$IDX" -eq 0 ]; then
+            printf "\033[%d;%dH\033[44;37;1m%-*s\033[0m" "$((TOP + 4))" "$((LEFT + 3))" 60 "$L1"
+            printf "\033[%d;%dH\033[47;30m%-*s\033[0m" "$((TOP + 5))" "$((LEFT + 3))" 60 "$L2"
+        else
+            printf "\033[%d;%dH\033[47;30m%-*s\033[0m" "$((TOP + 4))" "$((LEFT + 3))" 60 "$L1"
+            printf "\033[%d;%dH\033[44;37;1m%-*s\033[0m" "$((TOP + 5))" "$((LEFT + 3))" 60 "$L2"
+        fi
+        printf "\033[%d;%dH\033[47;34;1m [Up/Down] Move   [Space] Toggle [*]   [Enter] Done \033[0m" "$((TOP + 9))" "$((LEFT + 3))"
+
+        local K=$(read_key)
+        case "$K" in
+            UP|DOWN) IDX=$((1 - IDX)) ;;
+            SPACE)
+                if [ "$IDX" -eq 0 ]; then
+                    [ "$SVC_WEB" = "ON" ] && SVC_WEB="OFF" || SVC_WEB="ON"
+                else
+                    [ "$SVC_SSH" = "ON" ] && SVC_SSH="OFF" || SVC_SSH="ON"
+                fi
+                ;;
+            ENTER|ESC)
+                stty echo icanon 2>/dev/null || true
+                printf "\033[?25h"
+                return 0
+                ;;
+        esac
+    done
 }
 
 show_summary_box() {
-    tui --title " Deployment Configuration " \
-        --msgbox "\n  Firmware Mode : $BOOT_MODE\n  Target Drive  : ${TARGET_DISK:-not selected}\n  Storage Mode  : $PART_MODE ($ROOT_FS)\n  Swapfile      : $SWAP_SIZE\n  Hostname      : $NEW_HOST\n  Timezone      : $TZ_LABEL ($TZ_POSIX)\n  Root Password : $([ -n "$ROOT_PASS" ] && echo "configured" || echo "none")\n  Sudo User     : ${NEW_USER:-disabled}\n  Autostart     : web=$SVC_WEB | sshd=$SVC_SSH" 15 54
+    local W=58 H=14
+    printf "\033[?25l"
+    draw_bg
+    draw_box " Deployment Configuration " "$H" "$W"
+    printf "\033[%d;%dH\033[47;30m  Firmware Mode : %-36s\033[0m" "$((TOP + 2))" "$((LEFT + 2))" "$BOOT_MODE"
+    printf "\033[%d;%dH\033[47;30m  Target Drive  : %-36s\033[0m" "$((TOP + 3))" "$((LEFT + 2))" "${TARGET_DISK:-not selected}"
+    printf "\033[%d;%dH\033[47;30m  Storage Mode  : %-36s\033[0m" "$((TOP + 4))" "$((LEFT + 2))" "$PART_MODE ($ROOT_FS)"
+    printf "\033[%d;%dH\033[47;30m  Swapfile      : %-36s\033[0m" "$((TOP + 5))" "$((LEFT + 2))" "$SWAP_SIZE"
+    printf "\033[%d;%dH\033[47;30m  Hostname      : %-36s\033[0m" "$((TOP + 6))" "$((LEFT + 2))" "$NEW_HOST"
+    printf "\033[%d;%dH\033[47;30m  Timezone      : %-36s\033[0m" "$((TOP + 7))" "$((LEFT + 2))" "$TZ_LABEL ($TZ_POSIX)"
+    printf "\033[%d;%dH\033[47;30m  Root Password : %-36s\033[0m" "$((TOP + 8))" "$((LEFT + 2))" "$([ -n "$ROOT_PASS" ] && echo "configured" || echo "none")"
+    printf "\033[%d;%dH\033[47;30m  Sudo User     : %-36s\033[0m" "$((TOP + 9))" "$((LEFT + 2))" "${NEW_USER:-disabled}"
+    printf "\033[%d;%dH\033[47;30m  Autostart     : %-36s\033[0m" "$((TOP + 10))" "$((LEFT + 2))" "web=$SVC_WEB | sshd=$SVC_SSH"
+    printf "\033[%d;%dH\033[44;37;1m  < OK >  \033[0m" "$((TOP + 12))" "$((LEFT + (W - 10) / 2))"
+    while true; do
+        local K=$(read_key)
+        [ "$K" = "ENTER" ] || [ "$K" = "ESC" ] || [ "$K" = "SPACE" ] && break
+    done
+    stty echo icanon 2>/dev/null || true
+    printf "\033[?25h"
 }
-
 install_deploy_deps() {
     local NEED=""
     command -v mkfs.ext4 >/dev/null 2>&1 || NEED="$NEED e2fsprogs"
@@ -336,7 +552,8 @@ install_deploy_deps() {
     fi
 
     if [ -n "$NEED" ]; then
-        kespkg install -y $NEED >>/tmp/deploy_err.log 2>&1
+        kespkg install -y $NEED >>/tmp/deploy_err.log 2>&1 || true
+        kespkg clean >/dev/null 2>&1 || true
         printf "/lib\n/usr/lib\n/usr/local/lib\n" > /etc/ld-musl-x86_64.path
     fi
 }
@@ -369,157 +586,121 @@ deploy_squashfs_system() {
 
 step_deploy() {
     if [ -z "$TARGET_DISK" ] && [ "$PART_MODE" = "auto" ]; then
-        tui --title " Missing Drive " --msgbox "\n\Z1Select a target drive in '4.Disks' or '5.Storage' first.\Zn" 7 58
+        tui_msg " Missing Drive " "Select a target drive in '4.Disks' or '5.Storage' first."
         return 0
     fi
     if [ "$PART_MODE" = "manual" ] && [ -z "$ROOT_PART" ]; then
-        tui --title " Missing Root " --msgbox "\n\Z1Assign a Root (/) partition in '5.Storage' first.\Zn" 7 56
+        tui_msg " Missing Root " "Assign a Root (/) partition in '5.Storage' first."
         return 0
     fi
 
-    local PLAN=""
-    if [ "$PART_MODE" = "auto" ]; then
-        PLAN="  - Wipe & partition $TARGET_DISK ($BOOT_MODE)\n  - Format Root (/) as $ROOT_FS"
-    else
-        PLAN="  - Mount Root (/): $ROOT_PART ($ROOT_FS)"
-        [ -n "$EFI_PART" ] && PLAN="$PLAN\n  - Mount EFI (/boot/efi): $EFI_PART"
-    fi
-
-    tui --title " Ready to Deploy " \
-        --yesno "\nDeployment Plan:\n\n${PLAN}\n  - Hostname: ${NEW_HOST} | Timezone: ${TZ_LABEL}\n  - User: ${NEW_USER:-root only} | Swap: ${SWAP_SIZE}\n\n\Z1WARNING: Target partitions will be overwritten!\Zn\n\nStart deployment now?" 15 64 || return 0
+    tui_yesno " Ready to Deploy " "WARNING: Target partitions on ${TARGET_DISK} will be erased! Start?" || return 0
 
     rm -f /tmp/deploy_err.log /tmp/deploy_fail.flag
-    (
-        echo "5"
-        echo "XXX"
-        echo "Installing partitioning and bootloader tools..."
-        echo "XXX"
+    tui_gauge " Deploying KestrelLinux 3.0 " "Checking bootloader and disk tools..." 5
+    install_deploy_deps
 
-        install_deploy_deps
+    tui_gauge " Deploying KestrelLinux 3.0 " "Preparing partitions and filesystems..." 15
+    umount -R /mnt/target >/dev/null 2>&1 || true
+    PART_PREFIX="$TARGET_DISK"
+    echo "$TARGET_DISK" | grep -qE "(nvme|mmcblk)" && PART_PREFIX="${TARGET_DISK}p"
 
-        echo "15"
-        echo "XXX"
-        echo "Preparing partitions and filesystems..."
-        echo "XXX"
-
-        umount -R /mnt/target >/dev/null 2>&1 || true
-        PART_PREFIX="$TARGET_DISK"
-        echo "$TARGET_DISK" | grep -qE "(nvme|mmcblk)" && PART_PREFIX="${TARGET_DISK}p"
-
-        if [ "$PART_MODE" = "auto" ]; then
-            sfdisk --delete "$TARGET_DISK" >/dev/null 2>&1 || true
-            if [ "$BOOT_MODE" = "UEFI" ]; then
-                EFI_PART="${PART_PREFIX}1"
-                ROOT_PART="${PART_PREFIX}2"
-                printf 'label: gpt\nsize=256M, type=U\ntype=L\n' | sfdisk --force "$TARGET_DISK" >>/tmp/deploy_err.log 2>&1
-                blockdev --rereadpt "$TARGET_DISK" >/dev/null 2>&1 || true
-                mdev -s >/dev/null 2>&1; sleep 1
-                mkfs.vfat -F 32 -n EFI "$EFI_PART" >>/tmp/deploy_err.log 2>&1
-            else
-                ROOT_PART="${PART_PREFIX}1"
-                printf 'label: dos\ntype=83, bootable\n' | sfdisk --force "$TARGET_DISK" >>/tmp/deploy_err.log 2>&1
-                blockdev --rereadpt "$TARGET_DISK" >/dev/null 2>&1 || true
-                mdev -s >/dev/null 2>&1; sleep 1
-            fi
-
-            case "$ROOT_FS" in
-                xfs) mkfs.xfs -f -q -L KESTREL_ROOT "$ROOT_PART" >>/tmp/deploy_err.log 2>&1 ;;
-                *)   mkfs.ext4 -F -q -L KESTREL_ROOT "$ROOT_PART" >>/tmp/deploy_err.log 2>&1 ;;
-            esac
+    if [ "$PART_MODE" = "auto" ]; then
+        sfdisk --delete "$TARGET_DISK" >/dev/null 2>&1 || true
+        if [ "$BOOT_MODE" = "UEFI" ]; then
+            EFI_PART="${PART_PREFIX}1"
+            ROOT_PART="${PART_PREFIX}2"
+            printf 'label: gpt\nsize=256M, type=U\ntype=L\n' | sfdisk --force "$TARGET_DISK" >>/tmp/deploy_err.log 2>&1
+            blockdev --rereadpt "$TARGET_DISK" >/dev/null 2>&1 || true
+            mdev -s >/dev/null 2>&1; sleep 1
+            mkfs.vfat -F 32 -n EFI "$EFI_PART" >>/tmp/deploy_err.log 2>&1
+        else
+            ROOT_PART="${PART_PREFIX}1"
+            printf 'label: dos\ntype=83, bootable\n' | sfdisk --force "$TARGET_DISK" >>/tmp/deploy_err.log 2>&1
+            blockdev --rereadpt "$TARGET_DISK" >/dev/null 2>&1 || true
+            mdev -s >/dev/null 2>&1; sleep 1
         fi
 
-        echo "30"
-        echo "XXX"
-        echo "Mounting target filesystems..."
-        echo "XXX"
+        case "$ROOT_FS" in
+            xfs) mkfs.xfs -f -q -L KESTREL_ROOT "$ROOT_PART" >>/tmp/deploy_err.log 2>&1 ;;
+            *)   mkfs.ext4 -F -q -L KESTREL_ROOT "$ROOT_PART" >>/tmp/deploy_err.log 2>&1 ;;
+        esac
+    fi
 
-        ROOT_UUID=$(blkid "$ROOT_PART" 2>/dev/null | sed -n 's/.*UUID="\([^"]*\)".*/\1/p')
-        mkdir -p /mnt/target >/dev/null 2>&1
-        mount "$ROOT_PART" /mnt/target >>/tmp/deploy_err.log 2>&1
-        if [ "$BOOT_MODE" = "UEFI" ] && [ -n "$EFI_PART" ]; then
-            mkdir -p /mnt/target/boot/efi >/dev/null 2>&1
-            mount "$EFI_PART" /mnt/target/boot/efi >>/tmp/deploy_err.log 2>&1
+    tui_gauge " Deploying KestrelLinux 3.0 " "Mounting target filesystems..." 30
+    ROOT_UUID=$(blkid "$ROOT_PART" 2>/dev/null | sed -n 's/.*UUID="\([^"]*\)".*/\1/p')
+    mkdir -p /mnt/target >/dev/null 2>&1
+    mount "$ROOT_PART" /mnt/target >>/tmp/deploy_err.log 2>&1
+    if [ "$BOOT_MODE" = "UEFI" ] && [ -n "$EFI_PART" ]; then
+        mkdir -p /mnt/target/boot/efi >/dev/null 2>&1
+        mount "$EFI_PART" /mnt/target/boot/efi >>/tmp/deploy_err.log 2>&1
+    fi
+
+    tui_gauge " Deploying KestrelLinux 3.0 " "Extracting SquashFS system image to disk..." 45
+    deploy_squashfs_system || true
+
+    if [ ! -f /tmp/deploy_fail.flag ]; then
+        tui_gauge " Deploying KestrelLinux 3.0 " "Generating fstab, swapfile and system identity..." 60
+        echo "$NEW_HOST" > /mnt/target/etc/hostname
+        echo "127.0.0.1 localhost $NEW_HOST" > /mnt/target/etc/hosts
+        echo "UUID=${ROOT_UUID} / ${ROOT_FS} rw,relatime 0 1" > /mnt/target/etc/fstab
+
+        if [ -n "$SWAP_SIZE" ] && [ "$SWAP_SIZE" != "0" ]; then
+            SWAP_MB=$(echo "$SWAP_SIZE" | awk '{
+                val = toupper($0);
+                if (val ~ /G(B)?$/) { sub(/G(B)?$/, "", val); print int(val * 1024); }
+                else { sub(/M(B)?$/, "", val); print int(val); }
+            }')
+            FREE_MB=$(df -m /mnt/target 2>/dev/null | awk 'NR==2 {print $4}')
+            if [ "$SWAP_MB" -gt 0 ] 2>/dev/null && [ "${FREE_MB:-0}" -gt $((SWAP_MB + 800)) ]; then
+                dd if=/dev/zero of=/mnt/target/swapfile bs=1M count="$SWAP_MB" >/dev/null 2>&1
+                chmod 600 /mnt/target/swapfile >/dev/null 2>&1
+                mkswap /mnt/target/swapfile >/dev/null 2>&1
+                echo "/swapfile none swap sw 0 0" >> /mnt/target/etc/fstab
+            fi
         fi
 
-        echo "45"
-        echo "XXX"
-        echo "Extracting SquashFS system image to disk..."
-        echo "XXX"
+        echo "$TZ_POSIX" > /mnt/target/etc/TZ
+        sed -i '/^export TZ=/d' /mnt/target/etc/profile >/dev/null 2>&1 || true
+        echo "export TZ=\"$TZ_POSIX\"" >> /mnt/target/etc/profile
 
-        deploy_squashfs_system
-        if [ ! -f /tmp/deploy_fail.flag ]; then
-            echo "60"
-            echo "XXX"
-            echo "Generating fstab, swapfile and system identity..."
-            echo "XXX"
+        if [ -n "$NEW_USER" ] || [ -n "$ROOT_PASS" ]; then
+            sed -i 's|^tty1::respawn:-/bin/sh|tty1::respawn:/sbin/getty 38400 tty1|' /mnt/target/etc/inittab
+        fi
 
-            echo "$NEW_HOST" > /mnt/target/etc/hostname
-            echo "127.0.0.1 localhost $NEW_HOST" > /mnt/target/etc/hosts
-            echo "UUID=${ROOT_UUID} / ${ROOT_FS} rw,relatime 0 1" > /mnt/target/etc/fstab
+        mount --bind /dev /mnt/target/dev >/dev/null 2>&1
+        mount --bind /proc /mnt/target/proc >/dev/null 2>&1
+        mount --bind /sys /mnt/target/sys >/dev/null 2>&1
+        cp /etc/resolv.conf /mnt/target/etc/resolv.conf >/dev/null 2>&1
 
-            if [ -n "$SWAP_SIZE" ] && [ "$SWAP_SIZE" != "0" ]; then
-                SWAP_MB=$(echo "$SWAP_SIZE" | awk '{
-                    val = toupper($0);
-                    if (val ~ /G(B)?$/) { sub(/G(B)?$/, "", val); print int(val * 1024); }
-                    else { sub(/M(B)?$/, "", val); print int(val); }
-                }')
-                if [ "$SWAP_MB" -gt 0 ] 2>/dev/null; then
-                    dd if=/dev/zero of=/mnt/target/swapfile bs=1M count="$SWAP_MB" >/dev/null 2>&1
-                    chmod 600 /mnt/target/swapfile >/dev/null 2>&1
-                    mkswap /mnt/target/swapfile >/dev/null 2>&1
-                    echo "/swapfile none swap sw 0 0" >> /mnt/target/etc/fstab
-                fi
-            fi
+        [ ! -f /mnt/target/etc/shadow ] && echo "root::0:0:99999:7:::" > /mnt/target/etc/shadow && chmod 600 /mnt/target/etc/shadow
+        [ -n "$ROOT_PASS" ] && echo "root:${ROOT_PASS}" | chroot /mnt/target /usr/sbin/chpasswd >/dev/null 2>&1 || true
 
-            echo "$TZ_POSIX" > /mnt/target/etc/TZ
-            sed -i '/^export TZ=/d' /mnt/target/etc/profile >/dev/null 2>&1 || true
-            echo "export TZ=\"$TZ_POSIX\"" >> /mnt/target/etc/profile
+        tui_gauge " Deploying KestrelLinux 3.0 " "Configuring users and services..." 75
+        PKGS=""
+        [ -n "$NEW_USER" ] && PKGS="$PKGS sudo"
+        [ "$ROOT_FS" = "xfs" ] && PKGS="$PKGS xfsprogs"
+        [ "$SVC_SSH" = "ON" ] && PKGS="$PKGS openssh-server openssh-keygen"
 
-            if [ -n "$NEW_USER" ] || [ -n "$ROOT_PASS" ]; then
-                sed -i 's|^tty1::respawn:-/bin/sh|tty1::respawn:/sbin/getty 38400 tty1|' /mnt/target/etc/inittab
-            fi
+        [ -n "$PKGS" ] && chroot /mnt/target /usr/bin/kespkg install -y $PKGS >>/tmp/deploy_err.log 2>&1 || true
 
-            mount --bind /dev /mnt/target/dev >/dev/null 2>&1
-            mount --bind /proc /mnt/target/proc >/dev/null 2>&1
-            mount --bind /sys /mnt/target/sys >/dev/null 2>&1
-            cp /etc/resolv.conf /mnt/target/etc/resolv.conf >/dev/null 2>&1
+        if [ -n "$NEW_USER" ]; then
+            chroot /mnt/target /usr/sbin/adduser -D -s /bin/sh "$NEW_USER" >/dev/null 2>&1 || true
+            echo "${NEW_USER}:${USER_PASS}" | chroot /mnt/target /usr/sbin/chpasswd >/dev/null 2>&1 || true
+            for grp in wheel audio video input netdev; do
+                chroot /mnt/target /usr/sbin/addgroup "$NEW_USER" "$grp" >/dev/null 2>&1 || true
+            done
+            mkdir -p /mnt/target/etc/sudoers.d >/dev/null 2>&1
+            echo "%wheel ALL=(ALL:ALL) ALL" > /mnt/target/etc/sudoers.d/wheel
+            chmod 0440 /mnt/target/etc/sudoers.d/wheel >/dev/null 2>&1
+        fi
 
-            [ ! -f /mnt/target/etc/shadow ] && echo "root::0:0:99999:7:::" > /mnt/target/etc/shadow && chmod 600 /mnt/target/etc/shadow
-            [ -n "$ROOT_PASS" ] && echo "root:${ROOT_PASS}" | chroot /mnt/target /usr/sbin/chpasswd >/dev/null 2>&1 || true
+        [ "$SVC_WEB" = "ON" ] && chroot /mnt/target /usr/bin/kessvc enable kesweb >/dev/null 2>&1 || true
+        [ "$SVC_SSH" = "ON" ] && chroot /mnt/target /usr/bin/kessvc enable sshd >/dev/null 2>&1 || true
 
-            echo "75"
-            echo "XXX"
-            echo "Installing core system components..."
-            echo "XXX"
-
-            PKGS=""
-            [ -n "$NEW_USER" ] && PKGS="$PKGS sudo"
-            [ "$ROOT_FS" = "xfs" ] && PKGS="$PKGS xfsprogs"
-            [ "$SVC_SSH" = "ON" ] && PKGS="$PKGS openssh-server openssh-keygen"
-
-            [ -n "$PKGS" ] && chroot /mnt/target /usr/bin/kespkg install -y $PKGS >>/tmp/deploy_err.log 2>&1 || true
-
-            if [ -n "$NEW_USER" ]; then
-                chroot /mnt/target /usr/sbin/adduser -D -s /bin/sh "$NEW_USER" >/dev/null 2>&1 || true
-                echo "${NEW_USER}:${USER_PASS}" | chroot /mnt/target /usr/sbin/chpasswd >/dev/null 2>&1 || true
-                for grp in wheel audio video input netdev; do
-                    chroot /mnt/target /usr/sbin/addgroup "$NEW_USER" "$grp" >/dev/null 2>&1 || true
-                done
-                mkdir -p /mnt/target/etc/sudoers.d >/dev/null 2>&1
-                echo "%wheel ALL=(ALL:ALL) ALL" > /mnt/target/etc/sudoers.d/wheel
-                chmod 0440 /mnt/target/etc/sudoers.d/wheel >/dev/null 2>&1
-            fi
-
-            [ "$SVC_WEB" = "ON" ] && chroot /mnt/target /usr/bin/kessvc enable kesweb >/dev/null 2>&1 || true
-            [ "$SVC_SSH" = "ON" ] && chroot /mnt/target /usr/bin/kessvc enable sshd >/dev/null 2>&1 || true
-
-            echo "90"
-            echo "XXX"
-            echo "Installing GRUB2 bootloader ($BOOT_MODE)..."
-            echo "XXX"
-
-            mkdir -p /mnt/target/etc/default /mnt/target/boot/grub >/dev/null 2>&1
-            cat << EOF > /mnt/target/etc/default/grub
+        tui_gauge " Deploying KestrelLinux 3.0 " "Installing GRUB2 bootloader ($BOOT_MODE)..." 90
+        mkdir -p /mnt/target/etc/default /mnt/target/boot/grub >/dev/null 2>&1
+        cat << EOF > /mnt/target/etc/default/grub
 GRUB_TIMEOUT=3
 GRUB_DISTRIBUTOR="KestrelLinux"
 GRUB_DEFAULT=0
@@ -527,17 +708,17 @@ GRUB_CMDLINE_LINUX_DEFAULT="rootwait loglevel=3 console=tty1"
 GRUB_DISABLE_OS_PROBER=true
 EOF
 
-            if [ "$BOOT_MODE" = "UEFI" ]; then
-                if ! grub-install --target=x86_64-efi --directory=/usr/lib/grub/x86_64-efi --efi-directory=/mnt/target/boot/efi --boot-directory=/mnt/target/boot --removable --no-nvram >>/tmp/deploy_err.log 2>&1; then
-                    echo "GRUB UEFI installation failed!" > /tmp/deploy_fail.flag
-                fi
-            else
-                if ! grub-install --target=i386-pc --directory=/usr/lib/grub/i386-pc --boot-directory=/mnt/target/boot "$TARGET_DISK" >>/tmp/deploy_err.log 2>&1; then
-                    echo "GRUB BIOS installation failed!" > /tmp/deploy_fail.flag
-                fi
+        if [ "$BOOT_MODE" = "UEFI" ]; then
+            if ! grub-install --target=x86_64-efi --directory=/usr/lib/grub/x86_64-efi --efi-directory=/mnt/target/boot/efi --boot-directory=/mnt/target/boot --removable --no-nvram >>/tmp/deploy_err.log 2>&1; then
+                echo "GRUB UEFI installation failed!" > /tmp/deploy_fail.flag
             fi
+        else
+            if ! grub-install --target=i386-pc --directory=/usr/lib/grub/i386-pc --boot-directory=/mnt/target/boot "$TARGET_DISK" >>/tmp/deploy_err.log 2>&1; then
+                echo "GRUB BIOS installation failed!" > /tmp/deploy_fail.flag
+            fi
+        fi
 
-            cat << EOF > /mnt/target/boot/grub/grub.cfg
+        cat << EOF > /mnt/target/boot/grub/grub.cfg
 set timeout=3
 set default=0
 
@@ -552,72 +733,57 @@ menuentry "KestrelLinux 3.0 (x86_64)" {
     initrd /boot/initramfs-6.8.img
 }
 EOF
-        fi
+    fi
 
-        [ "$BOOT_MODE" = "UEFI" ] && [ -n "$EFI_PART" ] && umount /mnt/target/boot/efi >/dev/null 2>&1 || true
-        umount /mnt/target/dev /mnt/target/proc /mnt/target/sys /mnt/target >/dev/null 2>&1 || true
-        rmdir /mnt/target >/dev/null 2>&1 || true
-        sync >/dev/null 2>&1
+    [ "$BOOT_MODE" = "UEFI" ] && [ -n "$EFI_PART" ] && umount /mnt/target/boot/efi >/dev/null 2>&1 || true
+    umount /mnt/target/dev /mnt/target/proc /mnt/target/sys /mnt/target >/dev/null 2>&1 || true
+    rmdir /mnt/target >/dev/null 2>&1 || true
+    sync >/dev/null 2>&1
 
-        echo "100"
-        echo "XXX"
-        echo "Done!"
-        echo "XXX"
-        sleep 1
-    ) | tui --title " Deploying KestrelLinux 3.0 " --gauge "Initializing..." 8 64 0
+    tui_gauge " Deploying KestrelLinux 3.0 " "Deployment finished!" 100
+    sleep 1
 
     if [ -f /tmp/deploy_fail.flag ]; then
         local ERR_MSG=$(cat /tmp/deploy_fail.flag)
-        rm -f /tmp/deploy_fail.flag "$DIALOGRC"
-        tui --title " Deployment Failed " \
-            --msgbox "\n\Z1${ERR_MSG}\Zn\n\nDetails:\n$(tail -n 6 /tmp/deploy_err.log 2>/dev/null)" 14 68
-        clear
+        local DETAIL=$(tail -n 1 /tmp/deploy_err.log 2>/dev/null | cut -c1-56)
+        rm -f /tmp/deploy_fail.flag
+        tui_msg " Deployment Failed " "${ERR_MSG} (${DETAIL})"
+        printf "\033[?25h\033[0m\033[2J\033[1;1H"
         exit 1
     fi
 
-    rm -f "$DIALOGRC"
-    if tui --title " Complete " \
-        --yesno "\nKestrelLinux 3.0 is ready!\n\nRemove installation media and reboot now?" 9 52; then
-        clear
+    if tui_yesno " Complete " "KestrelLinux 3.0 is ready! Remove media and reboot now?"; then
+        printf "\033[?25h\033[0m\033[2J\033[1;1H"
         reboot -f
     fi
-    clear
+    printf "\033[?25h\033[0m\033[2J\033[1;1H"
     exit 0
 }
 
 while true; do
-    CHOICE=$(tui --title " KestrelLinux 3.0 Setup " \
-        --extra-button --extra-label "Summary" \
-        --cancel-label "Quit" \
-        --menu "Firmware: ${BOOT_MODE} | Configure sections and select Deploy:" 18 74 8 \
+    tui_menu " KestrelLinux 3.0 Setup " "Firmware: ${BOOT_MODE} | Configure sections and select Deploy:" 18 76 9 \
         "1.Network"  "Configure Wi-Fi or Ethernet (kesnet)" \
         "2.Identity" "Hostname [${NEW_HOST}] & Timezone [${TZ_LABEL}]" \
         "3.Accounts" "Root password & sudo user [${NEW_USER:-none}]" \
         "4.Disks"    "Select drive [${TARGET_DISK:-none}] & partition (cfdisk/fdisk)" \
         "5.Storage"  "Layout [${PART_MODE}/${ROOT_FS}], format & swap [${SWAP_SIZE}]" \
         "6.Services" "Autostart services [web:${SVC_WEB} sshd:${SVC_SSH}]" \
-        "7.Deploy"   "Install tools & write KestrelLinux 3.0 to disk" \
-        "8.Quit"     "Return to shell" 3>&1 1>&2 2>&3)
-    RET=$?
+        "7.Summary"  "Review current deployment configuration" \
+        "8.Deploy"   "Write KestrelLinux 3.0 to disk" \
+        "9.Quit"     "Return to shell" || break
 
-    if [ $RET -eq 3 ]; then
-        show_summary_box
-        continue
-    elif [ $RET -ne 0 ]; then
-        break
-    fi
-
-    case "$CHOICE" in
+    case "$MENU_RESULT" in
         1.Network)  step_network ;;
         2.Identity) step_identity ;;
         3.Accounts) step_accounts ;;
         4.Disks)    step_disks ;;
         5.Storage)  step_storage ;;
         6.Services) step_services ;;
-        7.Deploy)   step_deploy ;;
-        8.Quit)     break ;;
+        7.Summary)  show_summary_box ;;
+        8.Deploy)   step_deploy ;;
+        9.Quit)     break ;;
     esac
 done
 
-rm -f "$DIALOGRC"
-clear
+stty echo icanon 2>/dev/null || true
+printf "\033[?25h\033[0m\033[2J\033[1;1H"
