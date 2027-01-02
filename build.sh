@@ -174,7 +174,7 @@ if [ ! -s "${CACHE_DIR}/APKINDEX.main" ]; then
     mv "${WORK_DIR}/APKINDEX" "${CACHE_DIR}/APKINDEX.main"
 fi
 
-PREINSTALL_PKGS="musl ncurses-terminfo-base libncursesw ncurses-libs libuuid libblkid libsmartcols libmount libfdisk cfdisk fdisk sfdisk e2fsprogs e2fsprogs-libs dosfstools grub grub-efi grub-bios efibootmgr efivar-libs popt device-mapper-libs lvm2-libs libaio freetype libpng brotli-libs libbz2 squashfs-tools zstd-libs zlib xz-libs lzo lz4-libs libnl3 iw libcrypto3 libssl3 dbus-libs pcsc-lite-libs wpa_supplicant"
+PREINSTALL_PKGS="musl ncurses-terminfo-base libncursesw ncurses-libs libuuid libblkid libeconf libsmartcols libmount libfdisk cfdisk fdisk sfdisk e2fsprogs e2fsprogs-libs libcom_err dosfstools grub grub-efi grub-bios efibootmgr efivar-libs popt device-mapper-libs lvm2-libs libaio freetype libpng brotli-libs libbz2 squashfs-tools zstd-libs zlib xz-libs lzo lz4-libs libnl3 iw libcrypto3 libssl3 dbus-libs pcsc-lite-libs wpa_supplicant"
 for P in $PREINSTALL_PKGS; do
     P_VER=$(awk -v pkg="$P" '$0 == "P:"pkg { f=1; next } f && /^V:/ { print substr($0, 3); exit } /^$/ { f=0 }' "${CACHE_DIR}/APKINDEX.main")
     if [ -n "$P_VER" ]; then
