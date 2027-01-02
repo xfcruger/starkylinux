@@ -165,7 +165,8 @@ else
     cp -a "${CACHE_DIR}/busybox-rootfs-${BUSYBOX_VER}/"* "${ROOTFS_DIR}/"
     cp -a "${CACHE_DIR}/busybox-rootfs-${BUSYBOX_VER}/"* "${INITRD_DIR}/"
 fi
-echo "=== [4/6] Integrating musl libc, offline TUI, SquashFS tools & Wi-Fi ==="
+
+echo "=== [4/6] Integrating musl libc, offline tools, SquashFS & Wi-Fi ==="
 cd "${WORK_DIR}"
 if [ ! -s "${CACHE_DIR}/APKINDEX.main" ]; then
     rm -f "${CACHE_DIR}/APKINDEX.main" "${CACHE_DIR}/APKINDEX.tar.gz"
@@ -212,7 +213,6 @@ chmod 600 "${ROOTFS_DIR}/etc/shadow" 2>/dev/null || true
 chmod +x "${ROOTFS_DIR}/init"
 chmod +x "${ROOTFS_DIR}/etc/init.d/rcS"
 chmod +x "${ROOTFS_DIR}/usr/bin/kespkg"
-chmod +x "${ROOTFS_DIR}/usr/bin/kesinst"
 chmod +x "${ROOTFS_DIR}/usr/bin/kesnet"
 chmod +x "${ROOTFS_DIR}/usr/bin/kessvc"
 chmod +x "${ROOTFS_DIR}/usr/bin/keshw"
@@ -220,15 +220,17 @@ chmod +x "${ROOTFS_DIR}/usr/bin/kesweb"
 chmod +x "${ROOTFS_DIR}/usr/share/udhcpc/default.script"
 ln -sf kespkg "${ROOTFS_DIR}/usr/bin/pkg"
 
-
+# Move kesinst strictly into early initrd so installed system has zero installer traces
 mkdir -p "${INITRD_DIR}/usr/bin"
-mv "${ROOTFS_DIR}/usr/bin/kesinst" "${INITRD_DIR}/usr/bin/kesinst"
+mv -f "${ROOTFS_DIR}/usr/bin/kesinst" "${INITRD_DIR}/usr/bin/kesinst"
+rm -f "${ROOTFS_DIR}/usr/bin/kesinst" "${ROOTFS_DIR}/usr/bin/setup"
+sed -i '/alias setup=/d' "${ROOTFS_DIR}/etc/profile" 2>/dev/null || true
 chmod +x "${INITRD_DIR}/usr/bin/kesinst"
 
-# Build compressed SquashFS image of the full system
+# Build compressed SquashFS image of the clean system
 mksquashfs "${ROOTFS_DIR}" "${ISO_DIR}/live/filesystem.squashfs" -comp zstd -noappend -quiet
 
-# Build ultra-fast early initrd (mounts SquashFS + OverlayFS and calls switch_root)
+# Build ultra-fast early initrd
 cp "${ROOTFS_DIR}/init" "${INITRD_DIR}/init"
 chmod +x "${INITRD_DIR}/init"
 cd "${INITRD_DIR}"
@@ -247,5 +249,4 @@ GRUB_EOF
 
 cd "${ROOT_DIR}"
 grub-mkrescue -o "${ISO_NAME}" "${ISO_DIR}" 2>/dev/null
-
 echo "=== Done! Image created: ${ISO_NAME} ($(du -h "${ISO_NAME}" | cut -f1)) ==="
