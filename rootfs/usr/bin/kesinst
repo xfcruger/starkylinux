@@ -55,6 +55,7 @@ TZ_POSIX="UTC0"
 SVC_WEB="OFF"
 SVC_SSH="OFF"
 SWAP_SIZE="2G"
+
 step_network() {
     if command -v kesnet >/dev/null 2>&1; then
         kesnet
@@ -124,6 +125,7 @@ step_identity() {
         else printf "UTC%s%d:%02d\n", inv, h, m;
     }')
 }
+
 step_accounts() {
     local P1 P2 U UP1 UP2
     P1=$(tui --title " Accounts :: Root Password " \
@@ -160,7 +162,6 @@ step_accounts() {
         tui --title " Error " --msgbox "\n\Z1User password cannot be empty and must match.\Zn" 7 50
     fi
 }
-
 get_part_info() {
     local DEV="$1"
     local BNAME=$(basename "$DEV")
@@ -212,6 +213,7 @@ step_disks() {
     blockdev --rereadpt "$TARGET_DISK" 2>/dev/null || true
     mdev -s >/dev/null 2>&1
 }
+
 step_storage() {
     local MODE
     MODE=$(tui --title " Storage & Filesystems " \
@@ -303,6 +305,7 @@ step_storage() {
             ;;
     esac
 }
+
 step_services() {
     local SV
     SV=$(tui --title " Autostart Services " \
@@ -338,59 +341,30 @@ install_deploy_deps() {
     fi
 }
 
-copy_boot_kernel() {
-    for mdir in /media /mnt /run/media /cdrom; do
-        if [ -f "${mdir}/boot/vmlinuz" ]; then
-            cp "${mdir}/boot/vmlinuz" /mnt/target/boot/vmlinuz-6.8 >/dev/null 2>&1
-            cp "${mdir}/boot/initrd.img" /mnt/target/boot/initramfs-6.8.img >/dev/null 2>&1
-            return 0
-        fi
-    done
+deploy_squashfs_system() {
+    local MED="/run/initramfs/medium"
+    if [ ! -f "${MED}/live/filesystem.squashfs" ]; then
+        echo "SquashFS image not found at ${MED}/live/filesystem.squashfs!" > /tmp/deploy_fail.flag
+        return 1
+    fi
 
-    mkdir -p /mnt/media >/dev/null 2>&1
-    for blk in /sys/class/block/*; do
-        [ -e "$blk" ] || continue
-        local BNAME=$(basename "$blk")
-        case "$BNAME" in
-            loop*|ram*|zram*|dm-*) continue ;;
-        esac
-        local DEV="/dev/${BNAME}"
-        [ -b "$DEV" ] || continue
-        [ "$DEV" = "$TARGET_DISK" ] && continue
-        [ "$DEV" = "$ROOT_PART" ] && continue
-        [ "$DEV" = "$EFI_PART" ] && continue
+    if ! unsquashfs -f -d /mnt/target "${MED}/live/filesystem.squashfs" >>/tmp/deploy_err.log 2>&1; then
+        echo "Failed to extract filesystem.squashfs to target disk!" > /tmp/deploy_fail.flag
+        return 1
+    fi
 
-        if mount -o ro "$DEV" /mnt/media >/dev/null 2>&1; then
-            if [ -f /mnt/media/boot/vmlinuz ]; then
-                cp /mnt/media/boot/vmlinuz /mnt/target/boot/vmlinuz-6.8 >/dev/null 2>&1
-                cp /mnt/media/boot/initrd.img /mnt/target/boot/initramfs-6.8.img >/dev/null 2>&1
-                umount /mnt/media >/dev/null 2>&1
-                rmdir /mnt/media >/dev/null 2>&1 || true
-                return 0
-            fi
-            for iso in /mnt/media/kestrellinux*.iso /mnt/media/*/kestrellinux*.iso; do
-                if [ -f "$iso" ]; then
-                    mkdir -p /mnt/iso >/dev/null 2>&1
-                    if mount -o ro,loop "$iso" /mnt/iso >/dev/null 2>&1; then
-                        if [ -f /mnt/iso/boot/vmlinuz ]; then
-                            cp /mnt/iso/boot/vmlinuz /mnt/target/boot/vmlinuz-6.8 >/dev/null 2>&1
-                            cp /mnt/iso/boot/initrd.img /mnt/target/boot/initramfs-6.8.img >/dev/null 2>&1
-                            umount /mnt/iso >/dev/null 2>&1
-                            rmdir /mnt/iso >/dev/null 2>&1 || true
-                            umount /mnt/media >/dev/null 2>&1
-                            rmdir /mnt/media >/dev/null 2>&1 || true
-                            return 0
-                        fi
-                        umount /mnt/iso >/dev/null 2>&1
-                    fi
-                    rmdir /mnt/iso >/dev/null 2>&1 || true
-                fi
-            done
-            umount /mnt/media >/dev/null 2>&1
-        fi
-    done
-    rmdir /mnt/media >/dev/null 2>&1 || true
-    return 1
+    mkdir -p /mnt/target/boot/grub /mnt/target/proc /mnt/target/sys /mnt/target/dev /mnt/target/tmp /mnt/target/run /mnt/target/mnt /mnt/target/home >/dev/null 2>&1
+    chmod 1777 /mnt/target/tmp >/dev/null 2>&1
+    rm -f /mnt/target/usr/bin/kesinst >/dev/null 2>&1
+
+    if [ -f "${MED}/boot/vmlinuz" ] && [ -f "${MED}/boot/initrd.img" ]; then
+        cp "${MED}/boot/vmlinuz" /mnt/target/boot/vmlinuz-6.8 >/dev/null 2>&1
+        cp "${MED}/boot/initrd.img" /mnt/target/boot/initramfs-6.8.img >/dev/null 2>&1
+    else
+        echo "Could not find kernel vmlinuz/initrd.img on ${MED}/boot!" > /tmp/deploy_fail.flag
+        return 1
+    fi
+    return 0
 }
 
 step_deploy() {
@@ -469,24 +443,10 @@ step_deploy() {
 
         echo "45"
         echo "XXX"
-        echo "Transferring KestrelLinux 3.0 system image..."
+        echo "Extracting SquashFS system image to disk..."
         echo "XXX"
 
-        mkdir -p /mnt/target/boot/grub /mnt/target/proc /mnt/target/sys /mnt/target/dev /mnt/target/tmp /mnt/target/run /mnt/target/mnt /mnt/target/home >/dev/null 2>&1
-        chmod 1777 /mnt/target/tmp >/dev/null 2>&1
-
-        for dir in bin sbin etc root usr var; do
-            [ -d "/$dir" ] && cp -a "/$dir" /mnt/target/ >/dev/null 2>&1
-        done
-        mkdir -p /mnt/target/lib /mnt/target/lib64 /mnt/target/usr/lib >/dev/null 2>&1
-        cp -a /lib/* /mnt/target/lib/ >/dev/null 2>&1
-        printf "/lib\n/usr/lib\n/usr/local/lib\n" > /mnt/target/etc/ld-musl-x86_64.path
-        rm -f /mnt/target/usr/bin/kesinst >/dev/null 2>&1
-
-        if ! copy_boot_kernel; then
-            echo "Could not find /boot/vmlinuz on any USB, CD or ISO media!" > /tmp/deploy_fail.flag
-        fi
-
+        deploy_squashfs_system
         if [ ! -f /tmp/deploy_fail.flag ]; then
             echo "60"
             echo "XXX"
