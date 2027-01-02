@@ -24,16 +24,19 @@ WORK_DIR="${ROOT_DIR}/build"
 SRC_DIR="${ROOT_DIR}/downloads"
 CACHE_DIR="${ROOT_DIR}/cache"
 ISO_DIR="${WORK_DIR}/iso"
-INITRAMFS_DIR="${WORK_DIR}/initramfs"
+ROOTFS_DIR="${WORK_DIR}/rootfs"
+INITRD_DIR="${WORK_DIR}/initrd"
 
 echo "=== [1/6] Preparing directories ==="
 rm -rf "${WORK_DIR}"
-mkdir -p "${SRC_DIR}" "${CACHE_DIR}" "${ISO_DIR}/boot/grub" "${INITRAMFS_DIR}"/{bin,sbin,etc,lib,root,tmp,proc,sys,dev,usr/bin,usr/sbin,usr/share/udhcpc}
+mkdir -p "${SRC_DIR}" "${CACHE_DIR}" "${ISO_DIR}/boot/grub" "${ISO_DIR}/live"
+mkdir -p "${ROOTFS_DIR}"/{bin,sbin,etc,lib,root,tmp,proc,sys,dev,run,mnt,home,usr/bin,usr/sbin,usr/share/udhcpc}
+mkdir -p "${INITRD_DIR}"/{bin,sbin,etc,proc,sys,dev,run,mnt/medium,mnt/squash,mnt/overlay,newroot}
 
-echo "=== [2/6] Building Linux Kernel ${KERNEL_VER} ==="
-if [ -f "${CACHE_DIR}/vmlinuz-${KERNEL_VER}" ]; then
-    echo "-> Using cached kernel!"
-    cp "${CACHE_DIR}/vmlinuz-${KERNEL_VER}" "${ISO_DIR}/boot/vmlinuz"
+echo "=== [2/6] Building Linux Kernel ${KERNEL_VER} (SquashFS + OverlayFS) ==="
+if [ -f "${CACHE_DIR}/vmlinuz-${KERNEL_VER}-sqfs" ]; then
+    echo "-> Using cached SquashFS kernel!"
+    cp "${CACHE_DIR}/vmlinuz-${KERNEL_VER}-sqfs" "${ISO_DIR}/boot/vmlinuz"
 else
     cd "${SRC_DIR}"
     if [ ! -f "linux-${KERNEL_VER}.tar.xz" ]; then
@@ -45,78 +48,50 @@ else
 
     make x86_64_defconfig
 
+    # Boot, UEFI & Bus
     scripts/config --enable BLK_DEV_INITRD
     scripts/config --enable EFI
     scripts/config --enable EFI_STUB
     scripts/config --enable EFIVAR_FS
-    scripts/config --enable EXT4_FS
-    scripts/config --enable VFAT_FS
-    scripts/config --enable EXFAT_FS
-    scripts/config --enable NTFS3_FS
-    scripts/config --enable ISO9660_FS
-    scripts/config --enable XFS_FS
     scripts/config --enable ACPI
+    scripts/config --enable PCI
 
+    # Storage (NVMe, SATA, SCSI, USB, VirtIO)
     scripts/config --enable BLK_DEV_NVME
     scripts/config --enable SCSI
     scripts/config --enable BLK_DEV_SD
+    scripts/config --enable BLK_DEV_SR
     scripts/config --enable ATA
     scripts/config --enable SATA_AHCI
     scripts/config --enable VMWARE_PVSCSI
     scripts/config --enable USB_STORAGE
+    scripts/config --enable VIRTIO_PCI
+    scripts/config --enable VIRTIO_BLK
 
+    # Filesystems, SquashFS & OverlayFS
+    scripts/config --enable EXT4_FS
+    scripts/config --enable XFS_FS
+    scripts/config --enable VFAT_FS
+    scripts/config --enable EXFAT_FS
+    scripts/config --enable NTFS3_FS
+    scripts/config --enable ISO9660_FS
+    scripts/config --enable TMPFS
+    scripts/config --enable SQUASHFS
+    scripts/config --enable SQUASHFS_XZ
+    scripts/config --enable SQUASHFS_ZSTD
+    scripts/config --enable OVERLAY_FS
+
+    # ZRAM Compression
     scripts/config --enable ZSMALLOC
     scripts/config --enable ZRAM
     scripts/config --enable CRYPTO_LZ4
     scripts/config --enable ZRAM_DEF_COMP_LZ4
 
+    # Display, Input & Sound
     scripts/config --enable DRM
     scripts/config --enable DRM_FBDEV_EMULATION
     scripts/config --enable DRM_SIMPLEDRM
     scripts/config --enable DRM_VMWGFX
-
-    scripts/config --enable PCI
-    scripts/config --enable NETDEVICES
-    scripts/config --enable ETHERNET
-    scripts/config --enable E1000
-    scripts/config --enable E1000E
-    scripts/config --enable IGB
-    scripts/config --enable R8169
-    scripts/config --enable TIGON3
-    scripts/config --enable ATL1C
-    scripts/config --enable USB_NET_DRIVERS
-    scripts/config --enable USB_USBNET
-    scripts/config --enable USB_NET_CDCETHER
-    scripts/config --enable USB_NET_CDC_NCM
-    scripts/config --enable USB_NET_RNDIS_HOST
-    scripts/config --enable CFG80211
-    scripts/config --enable MAC80211
-    scripts/config --enable WLAN
-    scripts/config --enable IWLWIFI
-    scripts/config --enable IWLMVM
-    scripts/config --enable IWLDVM
-    scripts/config --enable ATH9K
-    scripts/config --enable ATH10K
-    scripts/config --enable ATH10K_PCI
-    scripts/config --enable ATH11K
-    scripts/config --enable ATH11K_PCI
-    scripts/config --enable RTW88
-    scripts/config --enable RTW88_PCI
-    scripts/config --enable RTW88_8822BE
-    scripts/config --enable RTW88_8822CE
-    scripts/config --enable RTW88_8723DE
-    scripts/config --enable RTW88_8821CE
-    scripts/config --enable RTW89
-    scripts/config --enable RTW89_PCI
-    scripts/config --enable RTW89_8852AE
-    scripts/config --enable RTW89_8852BE
-    scripts/config --enable RTW89_8852CE
-    scripts/config --enable RTL8XXXU
-    scripts/config --enable MT76_CORE
-    scripts/config --enable MT7921E
-    scripts/config --enable BRCMFMAC
-    scripts/config --enable BRCMFMAC_PCIE
-
     scripts/config --enable HID_GENERIC
     scripts/config --enable USB_HID
     scripts/config --enable I2C_HID
@@ -125,10 +100,32 @@ else
     scripts/config --enable SND
     scripts/config --enable SND_HDA_INTEL
 
-    scripts/config --enable VIRTIO_PCI
-    scripts/config --enable VIRTIO_BLK
+    # Networking (Ethernet, USB Tethering, Wireless)
+    scripts/config --enable NETDEVICES
+    scripts/config --enable ETHERNET
+    scripts/config --enable E1000
+    scripts/config --enable E1000E
+    scripts/config --enable IGB
+    scripts/config --enable R8169
     scripts/config --enable VIRTIO_NET
+    scripts/config --enable USB_NET_DRIVERS
+    scripts/config --enable USB_USBNET
+    scripts/config --enable USB_NET_CDCETHER
+    scripts/config --enable USB_NET_CDC_NCM
+    scripts/config --enable USB_NET_RNDIS_HOST
+    scripts/config --enable USB_IPHETH
+    scripts/config --enable USB_RTL8152
+    scripts/config --enable CFG80211
+    scripts/config --enable MAC80211
+    scripts/config --enable WLAN
+    scripts/config --enable IWLWIFI
+    scripts/config --enable IWLMVM
+    scripts/config --enable RTW88
+    scripts/config --enable RTW88_PCI
+    scripts/config --enable RTW89
+    scripts/config --enable RTW89_PCI
 
+    # Strip Debug & Bloat
     scripts/config --disable DEBUG_INFO
     scripts/config --disable KPROBES
     scripts/config --disable PROFILING
@@ -141,13 +138,15 @@ else
     make olddefconfig
 
     make -j$(nproc) CC="gcc -std=gnu11 -Wno-error=unterminated-string-initialization" bzImage
-    cp arch/x86/boot/bzImage "${CACHE_DIR}/vmlinuz-${KERNEL_VER}"
-    cp "${CACHE_DIR}/vmlinuz-${KERNEL_VER}" "${ISO_DIR}/boot/vmlinuz"
+    cp arch/x86/boot/bzImage "${CACHE_DIR}/vmlinuz-${KERNEL_VER}-sqfs"
+    cp "${CACHE_DIR}/vmlinuz-${KERNEL_VER}-sqfs" "${ISO_DIR}/boot/vmlinuz"
 fi
+
 echo "=== [3/6] Building Static BusyBox ${BUSYBOX_VER} ==="
 if [ -d "${CACHE_DIR}/busybox-rootfs-${BUSYBOX_VER}" ]; then
     echo "-> Using cached BusyBox!"
-    cp -a "${CACHE_DIR}/busybox-rootfs-${BUSYBOX_VER}/"* "${INITRAMFS_DIR}/"
+    cp -a "${CACHE_DIR}/busybox-rootfs-${BUSYBOX_VER}/"* "${ROOTFS_DIR}/"
+    cp -a "${CACHE_DIR}/busybox-rootfs-${BUSYBOX_VER}/"* "${INITRD_DIR}/"
 else
     cd "${SRC_DIR}"
     if [ ! -f "busybox-${BUSYBOX_VER}.tar.bz2" ]; then
@@ -163,10 +162,10 @@ else
     make -j$(nproc) CC="gcc -std=gnu11"
     mkdir -p "${CACHE_DIR}/busybox-rootfs-${BUSYBOX_VER}"
     make CONFIG_PREFIX="${CACHE_DIR}/busybox-rootfs-${BUSYBOX_VER}" install
-    cp -a "${CACHE_DIR}/busybox-rootfs-${BUSYBOX_VER}/"* "${INITRAMFS_DIR}/"
+    cp -a "${CACHE_DIR}/busybox-rootfs-${BUSYBOX_VER}/"* "${ROOTFS_DIR}/"
+    cp -a "${CACHE_DIR}/busybox-rootfs-${BUSYBOX_VER}/"* "${INITRD_DIR}/"
 fi
-
-echo "=== [4/6] Integrating musl libc, offline TUI & compact Wi-Fi stack ==="
+echo "=== [4/6] Integrating musl libc, offline TUI, SquashFS tools & Wi-Fi ==="
 cd "${WORK_DIR}"
 if [ ! -s "${CACHE_DIR}/APKINDEX.main" ]; then
     rm -f "${CACHE_DIR}/APKINDEX.main" "${CACHE_DIR}/APKINDEX.tar.gz"
@@ -175,7 +174,7 @@ if [ ! -s "${CACHE_DIR}/APKINDEX.main" ]; then
     mv "${WORK_DIR}/APKINDEX" "${CACHE_DIR}/APKINDEX.main"
 fi
 
-PREINSTALL_PKGS="musl ncurses-terminfo-base libncursesw ncurses-libs dialog libnl3 iw libcrypto3 libssl3 dbus-libs pcsc-lite-libs wpa_supplicant"
+PREINSTALL_PKGS="musl ncurses-terminfo-base libncursesw ncurses-libs dialog libuuid libblkid libsmartcols libmount libfdisk cfdisk fdisk squashfs-tools zstd-libs zlib xz-libs libnl3 iw libcrypto3 libssl3 dbus-libs pcsc-lite-libs wpa_supplicant"
 for P in $PREINSTALL_PKGS; do
     P_VER=$(awk -v pkg="$P" '$0 == "P:"pkg { f=1; next } f && /^V:/ { print substr($0, 3); exit } /^$/ { f=0 }' "${CACHE_DIR}/APKINDEX.main")
     if [ -n "$P_VER" ]; then
@@ -184,7 +183,7 @@ for P in $PREINSTALL_PKGS; do
             echo "-> Fetching ${APK_NAME}..."
             wget -q -T 20 -O "${CACHE_DIR}/${APK_NAME}" "${ALPINE_MIRROR}/${APK_NAME}" || rm -f "${CACHE_DIR}/${APK_NAME}"
         fi
-        [ -s "${CACHE_DIR}/${APK_NAME}" ] && tar -xzf "${CACHE_DIR}/${APK_NAME}" -C "${INITRAMFS_DIR}" 2>/dev/null || true
+        [ -s "${CACHE_DIR}/${APK_NAME}" ] && tar -xzf "${CACHE_DIR}/${APK_NAME}" -C "${ROOTFS_DIR}" 2>/dev/null || true
     fi
 done
 
@@ -196,28 +195,38 @@ for FW_PKG in linux-firmware-iwlwifi linux-firmware-rtw88 linux-firmware-rtw89; 
             echo "-> Fetching ${FW_APK}..."
             wget -q -T 20 -O "${CACHE_DIR}/${FW_APK}" "${ALPINE_MIRROR}/${FW_APK}" || rm -f "${CACHE_DIR}/${FW_APK}"
         fi
-        [ -s "${CACHE_DIR}/${FW_APK}" ] && tar -xzf "${CACHE_DIR}/${FW_APK}" -C "${INITRAMFS_DIR}" 2>/dev/null || true
+        [ -s "${CACHE_DIR}/${FW_APK}" ] && tar -xzf "${CACHE_DIR}/${FW_APK}" -C "${ROOTFS_DIR}" 2>/dev/null || true
     fi
 done
 
-rm -f "${INITRAMFS_DIR}"/.PKGINFO "${INITRAMFS_DIR}"/.SIGN* "${INITRAMFS_DIR}"/.pre-install "${INITRAMFS_DIR}"/.post-install "${INITRAMFS_DIR}"/.trigger
+rm -f "${ROOTFS_DIR}"/.PKGINFO "${ROOTFS_DIR}"/.SIGN* "${ROOTFS_DIR}"/.pre-install "${ROOTFS_DIR}"/.post-install "${ROOTFS_DIR}"/.trigger
 
-echo "=== [5/6] Configuring rootfs, kespkg, and kesinst ==="
-cp -r "${ROOT_DIR}/rootfs/"* "${INITRAMFS_DIR}/"
-chmod 1777 "${INITRAMFS_DIR}/tmp"
-chmod 600 "${INITRAMFS_DIR}/etc/shadow" 2>/dev/null || true
-chmod +x "${INITRAMFS_DIR}/init"
-chmod +x "${INITRAMFS_DIR}/etc/init.d/rcS"
-chmod +x "${INITRAMFS_DIR}/usr/bin/kespkg"
-chmod +x "${INITRAMFS_DIR}/usr/bin/kesinst"
-chmod +x "${INITRAMFS_DIR}/usr/bin/kesnet"
-chmod +x "${INITRAMFS_DIR}/usr/bin/kessvc"
-chmod +x "${INITRAMFS_DIR}/usr/bin/keshw"
-chmod +x "${INITRAMFS_DIR}/usr/bin/kesweb"
-chmod +x "${INITRAMFS_DIR}/usr/share/udhcpc/default.script"
-ln -sf kespkg "${INITRAMFS_DIR}/usr/bin/pkg"
+echo "=== [5/6] Packing filesystem.squashfs & early initrd.img ==="
+cp -r "${ROOT_DIR}/rootfs/"* "${ROOTFS_DIR}/"
+mkdir -p "${ROOTFS_DIR}/lib64"
+ln -sf /lib/ld-musl-x86_64.so.1 "${ROOTFS_DIR}/lib64/ld-linux-x86-64.so.2"
+printf "/lib\n/usr/lib\n/usr/local/lib\n" > "${ROOTFS_DIR}/etc/ld-musl-x86_64.path"
 
-cd "${INITRAMFS_DIR}"
+chmod 1777 "${ROOTFS_DIR}/tmp"
+chmod 600 "${ROOTFS_DIR}/etc/shadow" 2>/dev/null || true
+chmod +x "${ROOTFS_DIR}/init"
+chmod +x "${ROOTFS_DIR}/etc/init.d/rcS"
+chmod +x "${ROOTFS_DIR}/usr/bin/kespkg"
+chmod +x "${ROOTFS_DIR}/usr/bin/kesinst"
+chmod +x "${ROOTFS_DIR}/usr/bin/kesnet"
+chmod +x "${ROOTFS_DIR}/usr/bin/kessvc"
+chmod +x "${ROOTFS_DIR}/usr/bin/keshw"
+chmod +x "${ROOTFS_DIR}/usr/bin/kesweb"
+chmod +x "${ROOTFS_DIR}/usr/share/udhcpc/default.script"
+ln -sf kespkg "${ROOTFS_DIR}/usr/bin/pkg"
+
+# Build compressed SquashFS image of the full system
+mksquashfs "${ROOTFS_DIR}" "${ISO_DIR}/live/filesystem.squashfs" -comp zstd -noappend -quiet
+
+# Build ultra-fast early initrd (mounts SquashFS + OverlayFS and calls switch_root)
+cp "${ROOTFS_DIR}/init" "${INITRD_DIR}/init"
+chmod +x "${INITRD_DIR}/init"
+cd "${INITRD_DIR}"
 find . -print0 | cpio --null -ov --format=newc 2>/dev/null | xz -9 --check=crc32 > "${ISO_DIR}/boot/initrd.img"
 
 echo "=== [6/6] Configuring GRUB and creating ISO ==="
