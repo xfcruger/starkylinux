@@ -1,25 +1,70 @@
 #!/bin/sh
 
-mount -t proc none /proc 2>/dev/null || true
-mount -t sysfs none /sys 2>/dev/null || true
-mount -t devtmpfs none /dev 2>/dev/null || true
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin
 
-ROOT_SPEC=$(sed -n 's/.*root=\([^ ]*\).*/\1/p' /proc/cmdline)
-if [ -n "$ROOT_SPEC" ]; then
-    mkdir -p /sysroot
-    TRIES=0
-    while [ "$TRIES" -lt 25 ]; do
-        mdev -s 2>/dev/null || true
-        REAL_DEV=$(findfs "$ROOT_SPEC" 2>/dev/null || true)
-        if [ -n "$REAL_DEV" ] && mount -o rw "$REAL_DEV" /sysroot 2>/dev/null; then
-            mount --move /proc /sysroot/proc
-            mount --move /sys /sysroot/sys
-            mount --move /dev /sysroot/dev
-            exec switch_root /sysroot /sbin/init
-        fi
-        sleep 0.5
-        TRIES=$((TRIES + 1))
-    done
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev 2>/dev/null || mdev -s
+echo /sbin/mdev > /proc/sys/kernel/hotplug
+mdev -s
+
+# If already booted from installed hard drive/SSD (/etc/init.d/rcS exists directly in rootfs)
+if [ -f /etc/init.d/rcS ] && [ ! -d /newroot ]; then
+    exec /sbin/init
 fi
 
-exec /sbin/init
+mkdir -p /mnt/medium /mnt/squash /mnt/overlay /newroot
+
+# Wait up to 8 seconds for USB/CD/NVMe storage devices to settle
+FOUND=0
+for TRY in 1 2 3 4 5 6 7 8; do
+    mdev -s
+    for blk in /sys/class/block/*; do
+        [ -e "$blk" ] || continue
+        BNAME=$(basename "$blk")
+        case "$BNAME" in
+            loop*|ram*|zram*|dm-*) continue ;;
+        esac
+        DEV="/dev/${BNAME}"
+        [ -b "$DEV" ] || continue
+
+        if mount -o ro "$DEV" /mnt/medium 2>/dev/null; then
+            if [ -f /mnt/medium/live/filesystem.squashfs ]; then
+                FOUND=1
+                break 2
+            fi
+            for iso in /mnt/medium/kestrellinux*.iso /mnt/medium/*/kestrellinux*.iso; do
+                if [ -f "$iso" ]; then
+                    mkdir -p /mnt/iso
+                    if mount -o ro,loop "$iso" /mnt/iso 2>/dev/null; then
+                        if [ -f /mnt/iso/live/filesystem.squashfs ]; then
+                            mount --move /mnt/iso /mnt/medium
+                            FOUND=1
+                            break 3
+                        fi
+                        umount /mnt/iso 2>/dev/null || true
+                    fi
+                fi
+            done
+            umount /mnt/medium 2>/dev/null || true
+        fi
+    done
+    sleep 1
+done
+
+if [ "$FOUND" -eq 0 ]; then
+    echo "!! ERROR: Could not locate live/filesystem.squashfs on any boot medium!"
+    exec /bin/sh
+fi
+
+mount -t squashfs -o loop,ro /mnt/medium/live/filesystem.squashfs /mnt/squash
+mount -t tmpfs tmpfs /mnt/overlay
+mkdir -p /mnt/overlay/upper /mnt/overlay/work
+mount -t overlay overlay -o lowerdir=/mnt/squash,upperdir=/mnt/overlay/upper,workdir=/mnt/overlay/work /newroot
+
+mkdir -p /newroot/run/initramfs/medium /newroot/run/initramfs/squash
+mount --move /mnt/medium /newroot/run/initramfs/medium
+mount --move /mnt/squash /newroot/run/initramfs/squash
+
+umount /proc /sys /dev 2>/dev/null || true
+exec switch_root /newroot /sbin/init
