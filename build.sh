@@ -220,6 +220,11 @@ chmod +x "${ROOTFS_DIR}/usr/bin/kesweb"
 chmod +x "${ROOTFS_DIR}/usr/share/udhcpc/default.script"
 ln -sf kespkg "${ROOTFS_DIR}/usr/bin/pkg"
 
+
+mkdir -p "${INITRD_DIR}/usr/bin"
+mv "${ROOTFS_DIR}/usr/bin/kesinst" "${INITRD_DIR}/usr/bin/kesinst"
+chmod +x "${INITRD_DIR}/usr/bin/kesinst"
+
 # Build compressed SquashFS image of the full system
 mksquashfs "${ROOTFS_DIR}" "${ISO_DIR}/live/filesystem.squashfs" -comp zstd -noappend -quiet
 
