@@ -1,248 +1,387 @@
 #!/bin/sh
 
 if [ "$(id -u)" -ne 0 ]; then
-    command -v sudo >/dev/null 2>&1 && exec sudo "$0" "$@"
-    printf "\033[1;31m!!\033[0m root privileges required\n" >&2
+    printf "\033[1;31m!!\033[0m kesnet must be run as root\n" >&2
     exit 1
 fi
 
-trap '' INT TSTP QUIT
+trap 'stty echo icanon 2>/dev/null || true; printf "\033[?25h\033[0m\n"; exit 130' INT TERM
+trap 'stty echo icanon 2>/dev/null || true; printf "\033[?25h\033[0m"' EXIT
 
-export TERMINFO=/etc/terminfo
-[ -d /usr/share/terminfo ] && export TERMINFO=/usr/share/terminfo
-export NCURSES_NO_UTF8_ACS=1
+FOOTER_TEXT="KestrelLinux 3.0  |  Network Manager (kesnet)"
 
-WPA_CONF="/etc/wpa_supplicant/wpa_supplicant.conf"
-FOOTER_TEXT="KestrelLinux 2.9  |  https://github.com"
-UI="dialog --ascii-lines --colors"
-
-tui() {
-    $UI "$@"
+get_term_size() {
+    ROWS=$(stty size 2>/dev/null | awk '{print $1}')
+    COLS=$(stty size 2>/dev/null | awk '{print $2}')
+    [ -z "$ROWS" ] && ROWS=25
+    [ -z "$COLS" ] && COLS=80
 }
 
-ensure_tools() {
-    local MISSING=""
-    command -v dialog >/dev/null 2>&1 || MISSING="$MISSING dialog"
-    command -v wpa_supplicant >/dev/null 2>&1 || MISSING="$MISSING wpa_supplicant"
-    command -v iw >/dev/null 2>&1 || MISSING="$MISSING iw"
-
-    if [ -n "$MISSING" ]; then
-        printf "\033[1;36m::\033[0m installing network tools:%s\n" "$MISSING"
-        kespkg install $MISSING || exit 1
-    fi
+draw_bg() {
+    get_term_size
+    printf "\033[44;37m\033[2J\033[1;1H"
+    local PAD=$(( (COLS - ${#FOOTER_TEXT}) / 2 ))
+    [ "$PAD" -lt 0 ] && PAD=0
+    printf "\033[%d;1H\033[40;37;1m%*s%s%*s\033[0m" "$ROWS" "$PAD" "" "$FOOTER_TEXT" "$((COLS - PAD - ${#FOOTER_TEXT}))" ""
 }
 
-get_wifi_iface() {
-    for dev in /sys/class/net/*; do
-        [ -d "$dev/wireless" ] && basename "$dev" && return 0
+draw_box() {
+    local TITLE="$1" H="$2" W="$3"
+    get_term_size
+    TOP=$(( (ROWS - H) / 2 ))
+    LEFT=$(( (COLS - W) / 2 ))
+    [ "$TOP" -lt 2 ] && TOP=2
+    [ "$LEFT" -lt 2 ] && LEFT=2
+
+    local i=1
+    while [ "$i" -le "$H" ]; do
+        printf "\033[%d;%dH\033[40m%*s\033[0m" "$((TOP + i))" "$((LEFT + 2))" "$W" ""
+        i=$((i + 1))
     done
-    return 1
+
+    printf "\033[%d;%dH\033[47;30m+%*s+\033[0m" "$TOP" "$LEFT" "$((W - 2))" "" | tr ' ' '-'
+    local TPAD=$(( (W - ${#TITLE} - 2) / 2 ))
+    [ "$TPAD" -lt 1 ] && TPAD=1
+    printf "\033[%d;%dH\033[47;34;1m %s \033[0m" "$TOP" "$((LEFT + TPAD))" "$TITLE"
+
+    i=1
+    while [ "$i" -lt "$((H - 1))" ]; do
+        printf "\033[%d;%dH\033[47;30m|%*s|\033[0m" "$((TOP + i))" "$LEFT" "$((W - 2))" ""
+        i=$((i + 1))
+    done
+    printf "\033[%d;%dH\033[47;30m+%*s+\033[0m" "$((TOP + H - 1))" "$LEFT" "$((W - 2))" "" | tr ' ' '-'
 }
 
-wifi_connect_menu() {
-    local WDEV=$(get_wifi_iface)
-    if [ -z "$WDEV" ]; then
-        tui --title " Wi-Fi " \
-            --msgbox "\n\Z1No wireless (Wi-Fi) network adapter detected on this machine.\Zn" 8 58
-        return 1
+read_key() {
+    local K1 K2 K3
+    stty -echo -icanon min 1 time 0 2>/dev/null || true
+    K1=$(dd bs=1 count=1 2>/dev/null)
+    if [ "$K1" = "$(printf '\033')" ]; then
+        stty -echo -icanon min 0 time 1 2>/dev/null || true
+        K2=$(dd bs=1 count=1 2>/dev/null)
+        K3=$(dd bs=1 count=1 2>/dev/null)
+        stty -echo -icanon min 1 time 0 2>/dev/null || true
+        case "${K2}${K3}" in
+            "[A"|"OA") echo "UP" ;;
+            "[B"|"OB") echo "DOWN" ;;
+            "[C"|"OC") echo "RIGHT" ;;
+            "[D"|"OD") echo "LEFT" ;;
+            "")        echo "ESC" ;;
+            *)         echo "OTHER" ;;
+        esac
+    elif [ -z "$K1" ]; then
+        echo "ENTER"
+    elif [ "$K1" = " " ]; then
+        echo "SPACE"
+    elif [ "$K1" = "q" ] || [ "$K1" = "Q" ]; then
+        echo "ESC"
+    else
+        echo "$K1"
+    fi
+}
+
+tui_menu() {
+    local TITLE="$1" SUB="$2" H="$3" W="$4" VIS="$5"
+    shift 5
+    local CNT=$(( $# / 2 ))
+    local IDX=0 OFF=0
+
+    printf "\033[?25l"
+    draw_bg
+    draw_box "$TITLE" "$H" "$W"
+    printf "\033[%d;%dH\033[47;30m%-*s\033[0m" "$((TOP + 1))" "$((LEFT + 2))" "$((W - 4))" "$SUB"
+
+    while true; do
+        [ "$IDX" -lt "$OFF" ] && OFF="$IDX"
+        [ "$IDX" -ge "$((OFF + VIS))" ] && OFF=$((IDX - VIS + 1))
+
+        local r=0
+        while [ "$r" -lt "$VIS" ]; do
+            local ITEM_I=$((OFF + r))
+            local ROW_Y=$((TOP + 3 + r))
+            if [ "$ITEM_I" -lt "$CNT" ]; then
+                local POS=$((ITEM_I * 2 + 1))
+                local TAG=$(eval "printf '%s' \"\${$POS}\"")
+                local DESC=$(eval "printf '%s' \"\${$((POS + 1))}\"")
+                local LINE=$(printf " %-16s %s" "$TAG" "$DESC" | cut -c1-$((W - 6)))
+                if [ "$ITEM_I" -eq "$IDX" ]; then
+                    printf "\033[%d;%dH\033[44;37;1m%-*s\033[0m" "$ROW_Y" "$((LEFT + 3))" "$((W - 6))" "$LINE"
+                else
+                    printf "\033[%d;%dH\033[47;30m%-*s\033[0m" "$ROW_Y" "$((LEFT + 3))" "$((W - 6))" "$LINE"
+                fi
+            else
+                printf "\033[%d;%dH\033[47;30m%*s\033[0m" "$ROW_Y" "$((LEFT + 3))" "$((W - 6))" ""
+            fi
+            r=$((r + 1))
+        done
+
+        printf "\033[%d;%dH\033[47;34;1m [Up/Down] Move   [Enter] Select   [Esc] Back \033[0m" "$((TOP + H - 2))" "$((LEFT + 3))"
+
+        local KEY=$(read_key)
+        case "$KEY" in
+            UP)    [ "$IDX" -gt 0 ] && IDX=$((IDX - 1)) ;;
+            DOWN)  [ "$IDX" -lt "$((CNT - 1))" ] && IDX=$((IDX + 1)) ;;
+            ENTER)
+                local POS=$((IDX * 2 + 1))
+                MENU_RESULT=$(eval "printf '%s' \"\${$POS}\"")
+                stty echo icanon 2>/dev/null || true
+                printf "\033[?25h"
+                return 0
+                ;;
+            ESC)
+                stty echo icanon 2>/dev/null || true
+                printf "\033[?25h"
+                return 1
+                ;;
+        esac
+    done
+}
+
+tui_input() {
+    local TITLE="$1" PROMPT="$2" DEFAULT="$3" SECRET="${4:-0}"
+    local W=58 H=9
+    draw_bg
+    draw_box "$TITLE" "$H" "$W"
+    printf "\033[%d;%dH\033[47;30m%-*s\033[0m" "$((TOP + 2))" "$((LEFT + 3))" "$((W - 6))" "$PROMPT"
+    printf "\033[%d;%dH\033[46;30m%*s\033[0m" "$((TOP + 4))" "$((LEFT + 3))" "$((W - 6))" ""
+    printf "\033[%d;%dH\033[47;34;1m [Enter] Confirm   (Leave empty to keep/skip) \033[0m" "$((TOP + 6))" "$((LEFT + 3))"
+    printf "\033[%d;%dH\033[46;30m\033[?25h" "$((TOP + 4))" "$((LEFT + 4))"
+
+    stty icanon 2>/dev/null || true
+    if [ "$SECRET" = "1" ]; then
+        stty -echo 2>/dev/null || true
+    else
+        stty echo 2>/dev/null || true
+        [ -n "$DEFAULT" ] && printf "\033[%d;%dH\033[47;30mCurrent: %s\033[0m" "$((TOP + 3))" "$((LEFT + 3))" "$DEFAULT"
+        printf "\033[%d;%dH\033[46;30m" "$((TOP + 4))" "$((LEFT + 4))"
+    fi
+    IFS= read -r INPUT_RESULT
+    stty echo icanon 2>/dev/null || true
+    printf "\033[0m"
+    [ -z "$INPUT_RESULT" ] && [ "$SECRET" = "0" ] && INPUT_RESULT="$DEFAULT"
+    return 0
+}
+
+tui_msg() {
+    local TITLE="$1" TEXT="$2"
+    local W=64 H=8
+    printf "\033[?25l"
+    draw_bg
+    draw_box "$TITLE" "$H" "$W"
+    printf "\033[%d;%dH\033[47;30m%-*s\033[0m" "$((TOP + 3))" "$((LEFT + 3))" "$((W - 6))" "$TEXT"
+    printf "\033[%d;%dH\033[44;37;1m  < OK >  \033[0m" "$((TOP + 5))" "$((LEFT + (W - 10) / 2))"
+    while true; do
+        local K=$(read_key)
+        [ "$K" = "ENTER" ] || [ "$K" = "ESC" ] || [ "$K" = "SPACE" ] && break
+    done
+    stty echo icanon 2>/dev/null || true
+    printf "\033[?25h"
+}
+
+tui_infobox() {
+    local TITLE="$1" TEXT="$2"
+    local W=56 H=7
+    printf "\033[?25l"
+    draw_bg
+    draw_box "$TITLE" "$H" "$W"
+    printf "\033[%d;%dH\033[47;30m%-*s\033[0m" "$((TOP + 3))" "$((LEFT + 3))" "$((W - 6))" "$TEXT"
+}
+detect_ifaces() {
+    WIFI_IF=""
+    ETH_IF=""
+    for iface in /sys/class/net/*; do
+        [ -e "$iface" ] || continue
+        local N=$(basename "$iface")
+        [ "$N" = "lo" ] && continue
+        if [ -d "$iface/wireless" ]; then
+            [ -z "$WIFI_IF" ] && WIFI_IF="$N"
+        else
+            [ -z "$ETH_IF" ] && ETH_IF="$N"
+        fi
+    done
+}
+
+wifi_menu() {
+    detect_ifaces
+    if [ -z "$WIFI_IF" ]; then
+        tui_msg " Wi-Fi Error " "No wireless adapter detected on this system!"
+        return 0
     fi
 
-    ip link set "$WDEV" up 2>/dev/null || true
-    tui --title " Scanning " \
-        --infobox "\nScanning Wi-Fi networks on \Z4$WDEV\Zn..." 6 48
+    ip link set "$WIFI_IF" up 2>/dev/null || true
+    tui_infobox " Wi-Fi Scanner " "Scanning wireless networks on ${WIFI_IF}..."
 
-    local SCAN_RAW=$(iw dev "$WDEV" scan 2>/dev/null | awk '
+    local SCAN_FILE=$(mktemp /tmp/keswifi.XXXXXX)
+    iw dev "$WIFI_IF" scan 2>/dev/null | awk '
         /^BSS / {
-            if (ssid != "") print ssid "|" sig "|" sec
-            ssid=""; sig="0"; sec="OPEN"
+            if (ssid != "") printf "%s\t%s dBm | %s\n", ssid, sig, sec
+            ssid=""; sig="-"; sec="OPEN"
         }
         /signal:/ { sig=$2 }
         /SSID:/ { sub(/^[ \t]*SSID: /, ""); ssid=$0 }
         /RSN:|WPA:/ { sec="WPA2" }
-        END { if (ssid != "") print ssid "|" sig "|" sec }
-    ' | sort -u)
-
-    if [ -z "$SCAN_RAW" ]; then
-        tui --title " Wi-Fi " \
-            --msgbox "\nNo Wi-Fi networks found in range." 7 44
-        return 1
-    fi
-
-    local IDX=0
-    local TMP_LIST=$(mktemp /tmp/kesnet_ssids.XXXXXX)
-
-    echo "$SCAN_RAW" | while IFS='|' read -r S_NAME S_SIG S_SEC; do
-        [ -z "$S_NAME" ] && continue
-        IDX=$((IDX + 1))
-        echo "${IDX}|${S_NAME}|${S_SEC}" >> "$TMP_LIST"
-    done
-
-    if [ ! -s "$TMP_LIST" ]; then
-        rm -f "$TMP_LIST"
-        tui --title " Wi-Fi " --msgbox "\nNo named SSIDs broadcast nearby." 7 44
-        return 1
-    fi
+        END { if (ssid != "") printf "%s\t%s dBm | %s\n", ssid, sig, sec }
+    ' | sort -u -t'	' -k1,1 > "$SCAN_FILE"
 
     set --
-    while IFS='|' read -r NUM NAME SEC; do
-        set -- "$@" "$NUM" "$NAME [$SEC]"
-    done < "$TMP_LIST"
+    while IFS='	' read -r S_NAME S_INFO; do
+        [ -z "$S_NAME" ] && continue
+        set -- "$@" "$S_NAME" "$S_INFO"
+    done < "$SCAN_FILE"
+    rm -f "$SCAN_FILE"
 
-    local CHOICE
-    CHOICE=$(tui --title " Select Wi-Fi ($WDEV) " \
-        --menu "Choose a wireless network to connect:" 17 64 8 "$@" 3>&1 1>&2 2>&3)
-    [ $? -ne 0 ] && { rm -f "$TMP_LIST"; return 0; }
+    set -- "$@" "[Hidden]" "Enter hidden network SSID manually"
 
-    local SEL_SSID=$(awk -F'|' -v n="$CHOICE" '$1 == n {print $2}' "$TMP_LIST")
-    local SEL_SEC=$(awk -F'|' -v n="$CHOICE" '$1 == n {print $3}' "$TMP_LIST")
-    rm -f "$TMP_LIST"
+    tui_menu " Wi-Fi Networks (${WIFI_IF}) " "Select a Wi-Fi access point to connect:" 18 68 9 "$@" || return 0
+    local SSID="$MENU_RESULT"
 
-    local PASS=""
-    if [ "$SEL_SEC" != "OPEN" ]; then
-        PASS=$(tui --title " Wi-Fi Password " \
-            --insecure --passwordbox "\nEnter Wi-Fi password for:\n\Z4$SEL_SSID\Zn" 10 52 3>&1 1>&2 2>&3)
-        [ $? -ne 0 ] && return 0
+    if [ "$SSID" = "[Hidden]" ]; then
+        tui_input " Hidden Wi-Fi " "Enter hidden network SSID:" "" 0
+        SSID="$INPUT_RESULT"
+        [ -z "$SSID" ] && return 0
     fi
 
-    tui --title " Connecting " \
-        --infobox "\nConnecting to \Z4$SEL_SSID\Zn..." 6 48
+    tui_input " Wi-Fi Security ($SSID) " "Enter WPA2 password (leave empty for Open):" "" 1
+    local PASS="$INPUT_RESULT"
 
-    mkdir -p "$(dirname "$WPA_CONF")"
-    cat << EOF > "$WPA_CONF"
+    tui_infobox " Connecting " "Connecting ${WIFI_IF} to '${SSID}'..."
+
+    killall wpa_supplicant 2>/dev/null || true
+    killall udhcpc 2>/dev/null || true
+    mkdir -p /etc/wpa_supplicant /var/run/wpa_supplicant
+
+    if [ -n "$PASS" ]; then
+        cat << EOF > /etc/wpa_supplicant/wpa_supplicant.conf
 ctrl_interface=/var/run/wpa_supplicant
 update_config=1
-EOF
-
-    if [ "$SEL_SEC" = "OPEN" ] || [ -z "$PASS" ]; then
-        cat << EOF >> "$WPA_CONF"
-
 network={
-    ssid="$SEL_SSID"
+    ssid="${SSID}"
+    psk="${PASS}"
+}
+EOF
+    else
+        cat << EOF > /etc/wpa_supplicant/wpa_supplicant.conf
+ctrl_interface=/var/run/wpa_supplicant
+update_config=1
+network={
+    ssid="${SSID}"
     key_mgmt=NONE
 }
 EOF
-    else
-        wpa_passphrase "$SEL_SSID" "$PASS" >> "$WPA_CONF"
     fi
-    chmod 600 "$WPA_CONF"
+    chmod 600 /etc/wpa_supplicant/wpa_supplicant.conf
 
-    killall wpa_supplicant 2>/dev/null || true
-    sleep 0.3
-    wpa_supplicant -B -i "$WDEV" -c "$WPA_CONF" >/dev/null 2>&1
-    udhcpc -i "$WDEV" -t 5 -n -q >/dev/null 2>&1
+    wpa_supplicant -B -i "$WIFI_IF" -c /etc/wpa_supplicant/wpa_supplicant.conf >/dev/null 2>&1 || true
+    sleep 2
+    udhcpc -i "$WIFI_IF" -t 5 -n -q >/dev/null 2>&1 || true
 
-    local NEW_IP=$(ip -4 addr show "$WDEV" | awk '/inet / {sub(/\/.*/, "", $2); print $2; exit}')
-    if [ -n "$NEW_IP" ]; then
-        tui --title " Connected " \
-            --msgbox "\nSuccessfully connected to \Z4$SEL_SSID\Zn!\n\n  Interface  : $WDEV\n  IP Address : \Z2$NEW_IP\Zn" 10 52
+    local IP_ADDR=$(ip -4 addr show "$WIFI_IF" 2>/dev/null | awk '/inet / {print $2; exit}')
+    if [ -n "$IP_ADDR" ]; then
+        tui_msg " Wi-Fi Connected " "Connected to '${SSID}' (${IP_ADDR})"
     else
-        tui --title " Connection Failed " \
-            --msgbox "\n\Z1Failed to obtain IP address from $SEL_SSID.\Zn\nCheck password or router DHCP." 9 54
+        tui_msg " Connection Failed " "Could not obtain IP address from '${SSID}'."
     fi
 }
-ethernet_menu() {
-    set --
-    for dev in /sys/class/net/*; do
-        local DNAME=$(basename "$dev")
-        [ "$DNAME" = "lo" ] || [ -d "$dev/wireless" ] && continue
-        local STATE=$(cat "$dev/operstate" 2>/dev/null || echo "down")
-        local MAC=$(cat "$dev/address" 2>/dev/null || echo "00:00:00:00:00:00")
-        set -- "$@" "$DNAME" "$MAC ($STATE)"
-    done
 
-    if [ $# -eq 0 ]; then
-        tui --title " Ethernet " \
-            --msgbox "\nNo wired Ethernet adapters found." 7 44
+eth_menu() {
+    detect_ifaces
+    if [ -z "$ETH_IF" ]; then
+        tui_msg " Ethernet Error " "No wired or USB network adapter found!"
         return 0
     fi
 
-    local ETH_DEV
-    ETH_DEV=$(tui --title " Select Interface " \
-        --menu "Choose wired Ethernet interface to configure:" 15 66 5 "$@" 3>&1 1>&2 2>&3) || return 0
+    tui_menu " Ethernet / USB Tethering (${ETH_IF}) " "Choose IPv4 configuration mode:" 12 64 2 \
+        "dhcp"   "Automatic IPv4 via DHCP (Recommended)" \
+        "static" "Manual Static IPv4, Gateway & DNS" || return 0
 
-    local MODE
-    MODE=$(tui --title " Configure $ETH_DEV " \
-        --menu "Choose IP configuration method:" 12 56 2 \
-        "dhcp"   "Automatic IP via DHCP (Recommended)" \
-        "static" "Manual Static IPv4 address" 3>&1 1>&2 2>&3) || return 0
+    ip link set "$ETH_IF" up 2>/dev/null || true
 
-    ip link set "$ETH_DEV" up 2>/dev/null || true
-
-    if [ "$MODE" = "dhcp" ]; then
-        tui --title " DHCP " \
-            --infobox "\nRequesting IP via DHCP on \Z4$ETH_DEV\Zn..." 6 48
-        udhcpc -i "$ETH_DEV" -t 5 -n -q >/dev/null 2>&1
+    if [ "$MENU_RESULT" = "dhcp" ]; then
+        tui_infobox " DHCP " "Requesting IPv4 lease on ${ETH_IF}..."
+        killall udhcpc 2>/dev/null || true
+        ip addr flush dev "$ETH_IF" 2>/dev/null || true
+        udhcpc -i "$ETH_IF" -t 5 -n -q >/dev/null 2>&1 || true
+        local IP_ADDR=$(ip -4 addr show "$ETH_IF" 2>/dev/null | awk '/inet / {print $2; exit}')
+        if [ -n "$IP_ADDR" ]; then
+            tui_msg " Ethernet Ready " "Interface ${ETH_IF} configured: ${IP_ADDR}"
+        else
+            tui_msg " DHCP Failed " "No DHCP lease received on ${ETH_IF}."
+        fi
     else
-        local S_IP S_GW S_DNS
-        S_IP=$(tui --title " Static IP ($ETH_DEV) " \
-            --inputbox "\nEnter IPv4 address with CIDR mask:" 10 50 "192.168.1.100/24" 3>&1 1>&2 2>&3) || return 0
-        S_GW=$(tui --title " Default Gateway " \
-            --inputbox "\nEnter Gateway IPv4 address:" 10 50 "192.168.1.1" 3>&1 1>&2 2>&3) || return 0
-        S_DNS=$(tui --title " DNS Server " \
-            --inputbox "\nEnter primary DNS server:" 10 50 "1.1.1.1" 3>&1 1>&2 2>&3) || return 0
+        tui_input " Static IPv4 " "Enter IPv4 with CIDR (e.g. 192.168.1.50/24):" "192.168.1.50/24" 0
+        local SIP="$INPUT_RESULT"
+        [ -z "$SIP" ] && return 0
 
-        ip addr flush dev "$ETH_DEV" 2>/dev/null || true
-        ip addr add "$S_IP" dev "$ETH_DEV"
-        ip route del default 2>/dev/null || true
-        [ -n "$S_GW" ] && ip route add default via "$S_GW"
-        [ -n "$S_DNS" ] && printf "nameserver %s\nnameserver 8.8.8.8\n" "$S_DNS" > /etc/resolv.conf
-    fi
+        tui_input " Default Gateway " "Enter router gateway IP (e.g. 192.168.1.1):" "192.168.1.1" 0
+        local GW="$INPUT_RESULT"
 
-    local ETH_IP=$(ip -4 addr show "$ETH_DEV" | awk '/inet / {sub(/\/.*/, "", $2); print $2; exit}')
-    if [ -n "$ETH_IP" ]; then
-        tui --title " Connected " \
-            --msgbox "\nInterface  : \Z4$ETH_DEV\Zn\nIP Address : \Z2$ETH_IP\Zn" 9 46
-    else
-        tui --title " Error " \
-            --msgbox "\n\Z1Failed to configure IP on $ETH_DEV.\Zn" 8 48
+        tui_input " Primary DNS " "Enter DNS server IP (e.g. 1.1.1.1):" "1.1.1.1" 0
+        local DNS="$INPUT_RESULT"
+
+        killall udhcpc 2>/dev/null || true
+        ip addr flush dev "$ETH_IF" 2>/dev/null || true
+        ip addr add "$SIP" dev "$ETH_IF" 2>/dev/null || true
+        [ -n "$GW" ] && ip route add default via "$GW" 2>/dev/null || true
+        [ -n "$DNS" ] && echo "nameserver $DNS" > /etc/resolv.conf
+        tui_msg " Static IP Applied " "${ETH_IF} set to ${SIP}"
     fi
 }
 
-status_menu() {
-    local INFO="\n"
-    for dev in /sys/class/net/*; do
-        local DNAME=$(basename "$dev")
-        [ "$DNAME" = "lo" ] && continue
-        local STATE=$(cat "$dev/operstate" 2>/dev/null || echo "down")
-        local IP4=$(ip -4 addr show "$DNAME" | awk '/inet / {print $2; exit}')
-        local TYPE="Ethernet"
-        [ -d "$dev/wireless" ] && TYPE="Wi-Fi"
-        INFO="${INFO}  \Z4${DNAME}\Zn (${TYPE}) - ${STATE}\n    IPv4: \Z2${IP4:-none}\Zn\n\n"
+show_status() {
+    detect_ifaces
+    local W_IP="down" E_IP="down" GW="none" DNS="none"
+    [ -n "$WIFI_IF" ] && W_IP=$(ip -4 addr show "$WIFI_IF" 2>/dev/null | awk '/inet / {print $2; exit}')
+    [ -z "$W_IP" ] && W_IP="no IP"
+    [ -n "$ETH_IF" ] && E_IP=$(ip -4 addr show "$ETH_IF" 2>/dev/null | awk '/inet / {print $2; exit}')
+    [ -z "$E_IP" ] && E_IP="no IP"
+    GW=$(ip route 2>/dev/null | awk '/^default/ {print $3; exit}')
+    [ -z "$GW" ] && GW="none"
+    DNS=$(awk '/^nameserver/ {print $2; exit}' /etc/resolv.conf 2>/dev/null)
+    [ -z "$DNS" ] && DNS="none"
+
+    local W=62 H=11
+    printf "\033[?25l"
+    draw_bg
+    draw_box " Network Status " "$H" "$W"
+    printf "\033[%d;%dH\033[47;30m  Wi-Fi Interface : %-38s\033[0m" "$((TOP + 2))" "$((LEFT + 2))" "${WIFI_IF:-none} (${W_IP})"
+    printf "\033[%d;%dH\033[47;30m  Wired / USB Net : %-38s\033[0m" "$((TOP + 3))" "$((LEFT + 2))" "${ETH_IF:-none} (${E_IP})"
+    printf "\033[%d;%dH\033[47;30m  Default Gateway : %-38s\033[0m" "$((TOP + 4))" "$((LEFT + 2))" "$GW"
+    printf "\033[%d;%dH\033[47;30m  DNS Nameserver  : %-38s\033[0m" "$((TOP + 5))" "$((LEFT + 2))" "$DNS"
+    printf "\033[%d;%dH\033[44;37;1m  < OK >  \033[0m" "$((TOP + 8))" "$((LEFT + (W - 10) / 2))"
+    while true; do
+        local K=$(read_key)
+        [ "$K" = "ENTER" ] || [ "$K" = "ESC" ] || [ "$K" = "SPACE" ] && break
     done
-    local GW=$(ip route | awk '/default/ {print $3; exit}')
-    local DNS=$(awk '/nameserver/ {printf "%s ", $2}' /etc/resolv.conf)
-    INFO="${INFO}  Gateway : ${GW:-none}\n  DNS     : ${DNS:-none}"
-
-    tui --title " Network Status & IP " --msgbox "$INFO" 16 58
+    stty echo icanon 2>/dev/null || true
+    printf "\033[?25h"
 }
 
-disconnect_wifi() {
+disconnect_all() {
     killall wpa_supplicant 2>/dev/null || true
-    local WDEV=$(get_wifi_iface)
-    [ -n "$WDEV" ] && ip addr flush dev "$WDEV" 2>/dev/null || true
-    tui --title " Disconnected " --msgbox "\nWi-Fi disconnected." 7 38
+    killall udhcpc 2>/dev/null || true
+    detect_ifaces
+    [ -n "$WIFI_IF" ] && ip addr flush dev "$WIFI_IF" 2>/dev/null || true
+    [ -n "$ETH_IF" ] && ip addr flush dev "$ETH_IF" 2>/dev/null || true
+    tui_msg " Disconnected " "All network connections stopped."
 }
-
-ensure_tools
 
 while true; do
-    MAIN_CHOICE=$(tui --title " KestrelLinux 2.8 Network " \
-        --cancel-label "Quit" \
-        --menu "Configure network interfaces and wireless connections:" 17 70 5 \
-        "1.Wi-Fi"      "Scan and connect to a wireless network" \
-        "2.Ethernet"   "Configure wired Ethernet (DHCP or Static IP)" \
-        "3.Status"     "View active interfaces, IP addresses & DNS" \
-        "4.Disconnect" "Disconnect active Wi-Fi connection" \
-        "5.Quit"       "Return to previous screen" 3>&1 1>&2 2>&3)
+    detect_ifaces
+    tui_menu " KestrelLinux 3.0 Network " "Wi-Fi: ${WIFI_IF:-none} | Wired/USB: ${ETH_IF:-none}" 14 68 5 \
+        "1.Wi-Fi"      "Scan & connect to wireless networks (WPA2 / Open)" \
+        "2.Ethernet"   "Configure wired LAN or USB tethering (DHCP / Static)" \
+        "3.Status"     "Show active IPv4 addresses, gateway & DNS" \
+        "4.Disconnect" "Stop active Wi-Fi and DHCP sessions" \
+        "5.Exit"       "Return to previous screen" || break
 
-    [ $? -ne 0 ] && break
-    case "$MAIN_CHOICE" in
-        1.Wi-Fi)      wifi_connect_menu ;;
-        2.Ethernet)   ethernet_menu ;;
-        3.Status)     status_menu ;;
-        4.Disconnect) disconnect_wifi ;;
-        5.Quit)       break ;;
+    case "$MENU_RESULT" in
+        1.Wi-Fi)      wifi_menu ;;
+        2.Ethernet)   eth_menu ;;
+        3.Status)     show_status ;;
+        4.Disconnect) disconnect_all ;;
+        5.Exit)       break ;;
     esac
 done
 
-clear
+stty echo icanon 2>/dev/null || true
+printf "\033[?25h\033[0m\033[2J\033[1;1H"
