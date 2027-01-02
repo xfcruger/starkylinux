@@ -61,6 +61,7 @@ step_network() {
             ;;
     esac
 }
+
 step_identity() {
     hdr
     msg "Step 2/7 :: System Identity (Hostname & Timezone)"
@@ -120,7 +121,6 @@ step_identity() {
         else printf "UTC%s%d:%02d\n", inv, h, m;
     }')
 }
-
 step_accounts() {
     hdr
     msg "Step 3/7 :: User Accounts & Passwords"
@@ -171,6 +171,7 @@ step_accounts() {
         err "Password cannot be empty and must match. Try again.\n"
     done
 }
+
 get_part_info() {
     local DEV="$1"
     local BNAME=$(basename "$DEV")
@@ -364,61 +365,6 @@ step_services() {
     done
 }
 
-copy_boot_kernel() {
-    for mdir in /media /mnt /run/media /cdrom; do
-        if [ -f "${mdir}/boot/vmlinuz" ]; then
-            cp "${mdir}/boot/vmlinuz" /mnt/target/boot/vmlinuz-6.8
-            cp "${mdir}/boot/initrd.img" /mnt/target/boot/initramfs-6.8.img
-            return 0
-        fi
-    done
-
-    mkdir -p /mnt/media
-    for blk in /sys/class/block/*; do
-        [ -e "$blk" ] || continue
-        local BNAME=$(basename "$blk")
-        case "$BNAME" in
-            loop*|ram*|zram*|dm-*) continue ;;
-        esac
-        local DEV="/dev/${BNAME}"
-        [ -b "$DEV" ] || continue
-        [ "$DEV" = "$TARGET_DISK" ] && continue
-        [ "$DEV" = "$ROOT_PART" ] && continue
-        [ "$DEV" = "$EFI_PART" ] && continue
-
-        if mount -o ro "$DEV" /mnt/media >/dev/null 2>&1; then
-            if [ -f /mnt/media/boot/vmlinuz ]; then
-                cp /mnt/media/boot/vmlinuz /mnt/target/boot/vmlinuz-6.8
-                cp /mnt/media/boot/initrd.img /mnt/target/boot/initramfs-6.8.img
-                umount /mnt/media >/dev/null 2>&1
-                rmdir /mnt/media >/dev/null 2>&1 || true
-                return 0
-            fi
-            for iso in /mnt/media/kestrellinux*.iso /mnt/media/*/kestrellinux*.iso; do
-                if [ -f "$iso" ]; then
-                    mkdir -p /mnt/iso
-                    if mount -o ro,loop "$iso" /mnt/iso >/dev/null 2>&1; then
-                        if [ -f /mnt/iso/boot/vmlinuz ]; then
-                            cp /mnt/iso/boot/vmlinuz /mnt/target/boot/vmlinuz-6.8
-                            cp /mnt/iso/boot/initrd.img /mnt/target/boot/initramfs-6.8.img
-                            umount /mnt/iso >/dev/null 2>&1
-                            rmdir /mnt/iso >/dev/null 2>&1 || true
-                            umount /mnt/media >/dev/null 2>&1
-                            rmdir /mnt/media >/dev/null 2>&1 || true
-                            return 0
-                        fi
-                        umount /mnt/iso >/dev/null 2>&1
-                    fi
-                    rmdir /mnt/iso >/dev/null 2>&1 || true
-                fi
-            done
-            umount /mnt/media >/dev/null 2>&1
-        fi
-    done
-    rmdir /mnt/media >/dev/null 2>&1 || true
-    return 1
-}
-
 step_deploy() {
     hdr
     msg "Step 7/7 :: Deployment Summary & Installation"
@@ -485,24 +431,27 @@ step_deploy() {
     fi
     ok "Mounted at /mnt/target (UUID=${ROOT_UUID})"
 
-    msg "[3/6] Transferring KestrelLinux 3.0 system files..."
-    mkdir -p /mnt/target/boot/grub /mnt/target/proc /mnt/target/sys /mnt/target/dev /mnt/target/tmp /mnt/target/run /mnt/target/mnt /mnt/target/home /mnt/target/lib64 /mnt/target/usr/lib
-    chmod 1777 /mnt/target/tmp
-
-    for dir in bin sbin etc root usr var; do
-        [ -d "/$dir" ] && cp -a "/$dir" /mnt/target/
-    done
-    cp -a /lib/* /mnt/target/lib/
-    printf "/lib\n/usr/lib\n/usr/local/lib\n" > /mnt/target/etc/ld-musl-x86_64.path
-    rm -f /mnt/target/usr/bin/kesinst /mnt/target/usr/bin/setup
-    sed -i '/alias setup=/d' /mnt/target/etc/profile 2>/dev/null || true
-
-    if ! copy_boot_kernel; then
-        err "Could not find /boot/vmlinuz on any USB, CD or ISO media!"
+    msg "[3/6] Extracting SquashFS system image to disk..."
+    MED="/run/initramfs/medium"
+    if [ ! -f "${MED}/live/filesystem.squashfs" ]; then
+        err "SquashFS image not found at ${MED}/live/filesystem.squashfs"
         umount -R /mnt/target >/dev/null 2>&1 || true
         exit 1
     fi
-    ok "System files and kernel copied"
+    if ! unsquashfs -f -d /mnt/target "${MED}/live/filesystem.squashfs" >>/tmp/deploy_err.log 2>&1; then
+        err "Failed to extract filesystem.squashfs!"
+        cat /tmp/deploy_err.log
+        umount -R /mnt/target >/dev/null 2>&1 || true
+        exit 1
+    fi
+    mkdir -p /mnt/target/boot/grub /mnt/target/proc /mnt/target/sys /mnt/target/dev /mnt/target/tmp /mnt/target/run /mnt/target/mnt /mnt/target/home
+    chmod 1777 /mnt/target/tmp
+    rm -f /mnt/target/usr/bin/kesinst /mnt/target/usr/bin/setup
+    sed -i '/alias setup=/d' /mnt/target/etc/profile 2>/dev/null || true
+    cp "${MED}/boot/vmlinuz" /mnt/target/boot/vmlinuz-6.8
+    cp "${MED}/boot/initrd.img" /mnt/target/boot/initramfs-6.8.img
+    ok "SquashFS image extracted"
+
     msg "[4/6] Generating fstab, swapfile and system identity..."
     echo "$NEW_HOST" > /mnt/target/etc/hostname
     echo "127.0.0.1 localhost $NEW_HOST" > /mnt/target/etc/hosts
