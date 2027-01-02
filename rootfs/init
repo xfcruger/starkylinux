@@ -58,9 +58,16 @@ if [ "$FOUND" -eq 0 ]; then
 fi
 
 mount -t squashfs -o loop,ro /mnt/medium/live/filesystem.squashfs /mnt/squash
-mount -t tmpfs tmpfs /mnt/overlay
+mount -t tmpfs -o size=80% tmpfs /mnt/overlay
 mkdir -p /mnt/overlay/upper /mnt/overlay/work
 mount -t overlay overlay -o lowerdir=/mnt/squash,upperdir=/mnt/overlay/upper,workdir=/mnt/overlay/work /newroot
+
+# Inject kesinst and setup alias exclusively into the Live session
+if [ -f /usr/bin/kesinst ]; then
+    cp /usr/bin/kesinst /newroot/usr/bin/kesinst
+    chmod +x /newroot/usr/bin/kesinst
+    echo "alias setup='kesinst'" >> /newroot/etc/profile
+fi
 
 mkdir -p /newroot/run/initramfs/medium /newroot/run/initramfs/squash /newroot/proc /newroot/sys /newroot/dev /newroot/run
 mount --move /mnt/medium /newroot/run/initramfs/medium
