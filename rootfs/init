@@ -62,9 +62,11 @@ mount -t tmpfs tmpfs /mnt/overlay
 mkdir -p /mnt/overlay/upper /mnt/overlay/work
 mount -t overlay overlay -o lowerdir=/mnt/squash,upperdir=/mnt/overlay/upper,workdir=/mnt/overlay/work /newroot
 
-mkdir -p /newroot/run/initramfs/medium /newroot/run/initramfs/squash
+mkdir -p /newroot/run/initramfs/medium /newroot/run/initramfs/squash /newroot/proc /newroot/sys /newroot/dev /newroot/run
 mount --move /mnt/medium /newroot/run/initramfs/medium
 mount --move /mnt/squash /newroot/run/initramfs/squash
+mount --move /proc /newroot/proc
+mount --move /sys /newroot/sys
+mount --move /dev /newroot/dev
 
-umount /proc /sys /dev 2>/dev/null || true
 exec switch_root /newroot /sbin/init
