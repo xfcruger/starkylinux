@@ -594,7 +594,6 @@ menuentry "KestrelLinux 3.0 (x86_64)" {
     insmod xfs
     search --no-floppy --fs-uuid --set=root ${ROOT_UUID}
     linux /boot/vmlinuz-6.8 root=UUID=${ROOT_UUID} ro rootwait loglevel=3 console=tty1
-    initrd /boot/initramfs-6.8.img
 }
 EOF
 
